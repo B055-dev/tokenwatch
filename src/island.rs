@@ -1,0 +1,524 @@
+//! Always-on-top "island" overlay: a black pill at the top-center of the
+//! screen showing today's usage, which expands on hover.
+//!
+//! The OS window is kept as small as the pill (so it never blocks clicks on
+//! what's underneath) and is only enlarged while the pointer is over it; the
+//! pill itself animates smoothly inside the transparent window.
+
+use crate::pricing::Pricing;
+use crate::theme::*;
+use crate::ui::{countdown_short, fmt_cost, fmt_tokens};
+use crate::usage::{Limit, Source};
+use crate::{AggCache, Filter, Range, Snapshot};
+use chrono::{Duration, Local};
+use eframe::egui::{
+    self, emath::easing, Align2, Color32, CornerRadius, Pos2, Rect, Sense, Shape, Stroke,
+    Ui, Vec2, ViewportBuilder, ViewportCommand, ViewportId,
+};
+use std::sync::atomic::{AtomicBool, AtomicIsize, Ordering};
+use std::sync::{Arc, Mutex};
+
+const MARGIN: f32 = 2.0;
+const COLLAPSED: Vec2 = Vec2::new(250.0, 38.0);
+const EXPANDED: Vec2 = Vec2::new(400.0, 178.0);
+const TOP_OFFSET: f32 = 8.0;
+
+pub struct Island {
+    snap: Arc<Mutex<Snapshot>>,
+    pricing: Arc<Mutex<Option<Pricing>>>,
+    cache: Mutex<AggCache>,
+    placed: AtomicBool,
+    styled: AtomicBool,
+    hwnd: AtomicIsize,
+    region: Mutex<Option<[i32; 5]>>,
+    last_pill: Mutex<Option<Rect>>,
+    close: AtomicBool,
+}
+
+fn id() -> ViewportId {
+    ViewportId::from_hash_of("tokenwatch-island")
+}
+
+/// The overlay window is a fixed, invisible canvas; only the pill inside it
+/// (and the matching window region) changes size.
+const WINDOW: Vec2 = Vec2::new(520.0, 178.0);
+
+fn win_size(_expanded: bool) -> Vec2 {
+    WINDOW + Vec2::splat(MARGIN * 2.0)
+}
+
+impl Island {
+    pub fn new(snap: Arc<Mutex<Snapshot>>, pricing: Arc<Mutex<Option<Pricing>>>) -> Self {
+        Island {
+            snap,
+            pricing,
+            cache: Mutex::new(AggCache::default()),
+            placed: AtomicBool::new(false),
+            styled: AtomicBool::new(false),
+            hwnd: AtomicIsize::new(0),
+            region: Mutex::new(None),
+            last_pill: Mutex::new(None),
+            close: AtomicBool::new(false),
+        }
+    }
+
+    pub fn take_close_request(&self) -> bool {
+        if self.close.swap(false, Ordering::SeqCst) {
+            self.placed.store(false, Ordering::SeqCst);
+            self.styled.store(false, Ordering::SeqCst);
+            self.hwnd.store(0, Ordering::SeqCst);
+            *self.region.lock().unwrap() = None;
+            true
+        } else {
+            false
+        }
+    }
+}
+
+pub fn show(ctx: &egui::Context, island: &Arc<Island>) {
+    let builder = ViewportBuilder::default()
+        .with_title("tokenwatch overlay")
+        .with_decorations(false)
+        .with_always_on_top()
+        .with_taskbar(false)
+        .with_resizable(false)
+        .with_inner_size(win_size(true));
+    let isl = island.clone();
+    ctx.show_viewport_deferred(id(), builder, move |ui, _| isl.ui(ui));
+}
+
+fn place(ctx: &egui::Context) {
+    let size = win_size(true);
+    ctx.send_viewport_cmd(ViewportCommand::InnerSize(size));
+    if let Some(mon) = ctx.input(|i| i.viewport().monitor_size) {
+        let x = ((mon.x - size.x) / 2.0).round();
+        ctx.send_viewport_cmd(ViewportCommand::OuterPosition(Pos2::new(x, TOP_OFFSET)));
+    }
+}
+
+fn lerp(a: f32, b: f32, t: f32) -> f32 {
+    a + (b - a) * t
+}
+
+impl Island {
+    fn ui(&self, ui: &mut Ui) {
+        let ctx = ui.ctx().clone();
+        ctx.request_repaint_after(std::time::Duration::from_secs(1));
+
+        if !self.placed.swap(true, Ordering::SeqCst) {
+            place(&ctx);
+        }
+        if !self.styled.load(Ordering::SeqCst) {
+            let h = native_style();
+            if h != 0 {
+                self.hwnd.store(h, Ordering::SeqCst);
+                self.styled.store(true, Ordering::SeqCst);
+            }
+        }
+
+        // ---- data ----
+        let (events, generation, mut limits) = {
+            let s = self.snap.lock().unwrap();
+            let mut l: Vec<Limit> =
+                s.claude_limits.as_ref().map(|c| c.limits.clone()).unwrap_or_default();
+            l.extend(s.codex_limits.iter().cloned());
+            (s.events.clone(), s.generation, l)
+        };
+        let now = Local::now();
+        limits.retain(|l| l.resets_at.is_none_or(|r| r > now));
+        let agg = self.cache.lock().unwrap().get(
+            &events,
+            generation,
+            Range::Today,
+            Filter::Both,
+            &self.pricing,
+            now,
+        );
+        let live = events.last().is_some_and(|e| now - e.ts < Duration::seconds(90));
+        let burn: u64 = events
+            .iter()
+            .rev()
+            .take_while(|e| e.ts >= now - Duration::minutes(5))
+            .map(|e| e.total())
+            .sum::<u64>()
+            / 5;
+        let hottest = limits
+            .iter()
+            .max_by(|a, b| a.used_percent.total_cmp(&b.used_percent))
+            .cloned();
+
+        // ---- hover / animation / window size ----
+        // Hover = the real cursor is over the pill drawn last frame. Window
+        // pointer events are unreliable for a shaped, non-activating window,
+        // so poll the OS cursor instead (cheap; ~16 checks a second).
+        ctx.request_repaint_after(std::time::Duration::from_millis(60));
+        let last_pill = *self.last_pill.lock().unwrap();
+        let over_pill = match (cursor_in_window(self.hwnd.load(Ordering::SeqCst)), last_pill) {
+            (Some((x, y)), Some(r)) => {
+                let ppp = ctx.pixels_per_point();
+                r.expand(1.0).contains(Pos2::new(x / ppp, y / ppp))
+            }
+            (None, Some(r)) => ctx.input(|i| i.pointer.hover_pos()).is_some_and(|p| r.contains(p)),
+            _ => false,
+        };
+        let hovered = over_pill
+            || std::env::var_os("TOKENWATCH_ISLAND_EXPANDED").is_some()
+            || (std::env::var_os("TOKENWATCH_ISLAND_CYCLE").is_some()
+                && ctx.input(|i| i.time) % 1.6 < 0.8);
+        if std::env::var_os("TOKENWATCH_ISLAND_CYCLE").is_some() {
+            ctx.request_repaint();
+        }
+        let t = ctx.animate_bool_with_time_and_easing(
+            egui::Id::unique("island-t"),
+            hovered,
+            0.32,
+            easing::cubic_out,
+        );
+
+        // ---- collapsed content, measured first so the pill hugs it ----
+        let painter = ui.painter();
+        let g_total = painter.layout_no_wrap(fmt_tokens(agg.total.total()), semibold(14.5), TEXT);
+        let g_today = painter.layout_no_wrap("today".into(), regular(12.5), MUTED);
+        let g_claude = painter.layout_no_wrap(fmt_tokens(agg.claude.total()), semibold(13.0), TEXT);
+        let g_codex = painter.layout_no_wrap(fmt_tokens(agg.codex.total()), semibold(13.0), TEXT);
+        let g_cost = painter.layout_no_wrap(fmt_cost(&agg.total), regular(13.0), MUTED);
+        const PAD: f32 = 16.0;
+        const DOT: f32 = 8.0; // dot diameter
+        const DOT_GAP: f32 = 6.0;
+        let ring_w = if hottest.is_some() { 18.0 + 10.0 } else { 0.0 };
+        let collapsed_w = PAD
+            + DOT + 8.0 + g_total.size().x + 5.0 + g_today.size().x
+            + 16.0 + DOT + DOT_GAP + g_claude.size().x
+            + 12.0 + DOT + DOT_GAP + g_codex.size().x
+            + 16.0 + g_cost.size().x
+            + ring_w
+            + PAD;
+        let collapsed = Vec2::new(collapsed_w.ceil(), COLLAPSED.y);
+        let collapsed = Vec2::new(collapsed.x.min(WINDOW.x), collapsed.y);
+        let expanded = Vec2::new(EXPANDED.x.max(collapsed.x), EXPANDED.y);
+
+        // ---- pill ----
+        let win = ui.max_rect();
+        let size = Vec2::new(lerp(collapsed.x, expanded.x, t), lerp(collapsed.y, expanded.y, t));
+        let pill = Rect::from_min_size(
+            Pos2::new((win.center().x - size.x / 2.0).round(), win.top() + MARGIN),
+            size,
+        );
+        let radius = lerp(collapsed.y / 2.0, 26.0, t);
+        *self.last_pill.lock().unwrap() = Some(pill);
+        let p = ui.painter().with_clip_rect(pill);
+        p.rect_filled(pill, CornerRadius::same(radius as u8), Color32::BLACK);
+
+        // Clip the OS window to the pill: nothing around it is visible, and
+        // clicks outside it go to whatever is underneath. The window itself
+        // never moves or resizes, so the animation stays smooth.
+        let ppp = ctx.pixels_per_point();
+        let px = |v: f32| (v * ppp).round() as i32;
+        let shape = [px(pill.left()), px(pill.top()), px(pill.right()), px(pill.bottom()), px(radius * 2.0)];
+        let mut last = self.region.lock().unwrap();
+        if *last != Some(shape) && set_region(self.hwnd.load(Ordering::SeqCst), shape) {
+            *last = Some(shape);
+        }
+        drop(last);
+
+        let a_small = (1.0 - t * 2.5).clamp(0.0, 1.0);
+        let a_big = ((t - 0.45) / 0.55).clamp(0.0, 1.0);
+
+        // Collapsed content: live dot, total, then each tool, cost, limit gauge.
+        if a_small > 0.0 {
+            let a = |c: Color32| c.gamma_multiply(a_small);
+            let cy = pill.center().y;
+            let mut x = pill.left() + PAD;
+            let text = |x: &mut f32, g: Arc<egui::Galley>, col: Color32| {
+                let w = g.size().x;
+                p.galley_with_override_text_color(Pos2::new(*x, cy - g.size().y / 2.0), g, a(col));
+                *x += w;
+            };
+            p.circle_filled(Pos2::new(x + DOT / 2.0, cy), 4.0, a(if live { GREEN } else { SUBTLE }));
+            x += DOT + 8.0;
+            text(&mut x, g_total, TEXT);
+            x += 5.0;
+            text(&mut x, g_today, MUTED);
+            for (i, (g, col)) in [(g_claude, CLAUDE), (g_codex, CODEX)].into_iter().enumerate() {
+                x += if i == 0 { 16.0 } else { 12.0 };
+                p.circle_filled(Pos2::new(x + DOT / 2.0, cy), 3.5, a(col));
+                x += DOT + DOT_GAP;
+                text(&mut x, g, Color32::from_gray(200));
+            }
+            x += 16.0;
+            text(&mut x, g_cost, MUTED);
+            if let Some(l) = &hottest {
+                ring(&p, Pos2::new(pill.right() - PAD - 9.0, cy), 9.0, l, a_small);
+            }
+        }
+
+        // Expanded content
+        if a_big > 0.0 {
+            let c = |col: Color32| col.gamma_multiply(a_big);
+            let left = pill.left() + 22.0;
+            let right = pill.right() - 22.0;
+            let mut y = pill.top() + 24.0;
+
+            p.circle_filled(Pos2::new(left + 3.0, y), 4.0, c(if live { GREEN } else { SUBTLE }));
+            p.text(Pos2::new(left + 14.0, y), Align2::LEFT_CENTER, "Today", semibold(14.0), c(TEXT));
+            p.text(
+                Pos2::new(right, y),
+                Align2::RIGHT_CENTER,
+                format!("{}  ·  {}", fmt_tokens(agg.total.total()), fmt_cost(&agg.total)),
+                semibold(14.0),
+                c(TEXT),
+            );
+            y += 28.0;
+
+            for (src, tot) in [(Source::Claude, &agg.claude), (Source::Codex, &agg.codex)] {
+                let col = if src == Source::Claude { CLAUDE } else { CODEX };
+                p.circle_filled(Pos2::new(left + 3.0, y), 3.5, c(col));
+                p.text(Pos2::new(left + 14.0, y), Align2::LEFT_CENTER, src.label(), regular(13.0), c(MUTED));
+                p.text(Pos2::new(right, y), Align2::RIGHT_CENTER, fmt_cost(tot), regular(13.0), c(MUTED));
+                p.text(
+                    Pos2::new(right - 70.0, y),
+                    Align2::RIGHT_CENTER,
+                    fmt_tokens(tot.total()),
+                    semibold(13.0),
+                    c(TEXT),
+                );
+                y += 22.0;
+            }
+            y += 8.0;
+
+            // Limit gauges
+            // Room for three: Claude's 5-hour window, Claude's tightest weekly
+            // limit, and Codex's tightest limit.
+            let max_of = |f: &dyn Fn(&&Limit) -> bool| {
+                limits.iter().filter(f).max_by(|a, b| a.used_percent.total_cmp(&b.used_percent))
+            };
+            let shown: Vec<&Limit> = [
+                max_of(&|l| l.source == Source::Claude && l.window_minutes == 300),
+                max_of(&|l| l.source == Source::Claude && l.window_minutes != 300),
+                max_of(&|l| l.source == Source::Codex),
+            ]
+            .into_iter()
+            .flatten()
+            .collect();
+            if shown.is_empty() {
+                p.text(Pos2::new(left, y + 8.0), Align2::LEFT_CENTER, "No limit data yet", regular(12.0), c(SUBTLE));
+            } else {
+                let gap = 14.0;
+                let w = (right - left - gap * (shown.len() as f32 - 1.0)) / shown.len() as f32;
+                for (i, l) in shown.iter().enumerate() {
+                    let x0 = left + i as f32 * (w + gap);
+                    let tag = match l.source {
+                        Source::Claude => "Claude",
+                        Source::Codex => "Codex",
+                    };
+                    p.text(
+                        Pos2::new(x0, y),
+                        Align2::LEFT_CENTER,
+                        match l.name.strip_prefix("Weekly ") {
+                            // Model-specific weekly caps: the model name says enough.
+                            Some(model) => format!("{model} week"),
+                            None => format!("{tag} {}", short_window(&l.name)),
+                        },
+                        regular(11.5),
+                        c(MUTED),
+                    );
+                    p.text(
+                        Pos2::new(x0 + w, y),
+                        Align2::RIGHT_CENTER,
+                        format!("{:.0}%", l.used_percent),
+                        semibold(11.5),
+                        c(TEXT),
+                    );
+                    let track = Rect::from_min_size(Pos2::new(x0, y + 10.0), Vec2::new(w, 4.0));
+                    p.rect_filled(track, 2, c(TRACK));
+                    let mut fill = track;
+                    fill.set_width(w * (l.used_percent as f32 / 100.0).clamp(0.0, 1.0));
+                    if fill.width() > 0.5 {
+                        p.rect_filled(fill, 2, c(limit_color(l)));
+                    }
+                    if let Some(r) = l.resets_at {
+                        p.text(
+                            Pos2::new(x0, y + 24.0),
+                            Align2::LEFT_CENTER,
+                            countdown_short(r, now),
+                            regular(10.5),
+                            c(SUBTLE),
+                        );
+                    }
+                }
+            }
+
+            // Footer actions
+            let fy = pill.bottom() - 18.0;
+            p.text(
+                Pos2::new(left, fy),
+                Align2::LEFT_CENTER,
+                format!("{}/min", fmt_tokens(burn)),
+                regular(12.0),
+                c(SUBTLE),
+            );
+            let hide = p.text(Pos2::new(right, fy), Align2::RIGHT_CENTER, "Hide", regular(12.0), c(MUTED));
+            let open = p.text(
+                Pos2::new(hide.left() - 16.0, fy),
+                Align2::RIGHT_CENTER,
+                "Open tokenwatch",
+                regular(12.0),
+                c(MUTED),
+            );
+            if a_big > 0.9 {
+                let r_open = ui.interact(open.expand(4.0), egui::Id::unique("island-open"), Sense::click());
+                let r_hide = ui.interact(hide.expand(4.0), egui::Id::unique("island-hide"), Sense::click());
+                for r in [&r_open, &r_hide] {
+                    if r.hovered() {
+                        ctx.set_cursor_icon(egui::CursorIcon::PointingHand);
+                        let rr = r.rect.shrink(4.0);
+                        p.line_segment(
+                            [Pos2::new(rr.left(), rr.bottom() + 1.0), Pos2::new(rr.right(), rr.bottom() + 1.0)],
+                            Stroke::new(1.0, MUTED),
+                        );
+                    }
+                }
+                if r_open.clicked() {
+                    ctx.send_viewport_cmd_to(ViewportId::ROOT, ViewportCommand::Visible(true));
+                    ctx.send_viewport_cmd_to(ViewportId::ROOT, ViewportCommand::Minimized(false));
+                    ctx.send_viewport_cmd_to(ViewportId::ROOT, ViewportCommand::Focus);
+                }
+                if r_hide.clicked() {
+                    self.close.store(true, Ordering::SeqCst);
+                    ctx.request_repaint_of(ViewportId::ROOT);
+                }
+            }
+        }
+    }
+}
+
+fn limit_color(l: &Limit) -> Color32 {
+    if l.used_percent >= 90.0 {
+        RED
+    } else if l.used_percent >= 70.0 {
+        AMBER
+    } else if l.source == Source::Claude {
+        CLAUDE
+    } else {
+        CODEX
+    }
+}
+
+/// Small circular gauge for the most-used limit.
+fn ring(p: &egui::Painter, c: Pos2, r: f32, l: &Limit, alpha: f32) {
+    p.circle_stroke(c, r, Stroke::new(2.5, TRACK.gamma_multiply(alpha)));
+    let frac = (l.used_percent as f32 / 100.0).clamp(0.0, 1.0);
+    if frac > 0.0 {
+        let n = (48.0 * frac).ceil().max(2.0) as usize;
+        let start = -std::f32::consts::FRAC_PI_2;
+        let pts: Vec<Pos2> = (0..=n)
+            .map(|i| {
+                let a = start + std::f32::consts::TAU * frac * i as f32 / n as f32;
+                Pos2::new(c.x + r * a.cos(), c.y + r * a.sin())
+            })
+            .collect();
+        p.add(Shape::line(pts, Stroke::new(2.5, limit_color(l).gamma_multiply(alpha))));
+    }
+}
+
+/// Windows 11 draws rounded corners and a 1px border on every top-level
+/// window; turn those off so only our pill is visible, and make the overlay
+/// non-activating so clicking it never steals focus from what you're doing.
+#[cfg(windows)]
+fn native_style() -> isize {
+    use windows_sys::Win32::Graphics::Dwm::{
+        DwmSetWindowAttribute, DWMWA_BORDER_COLOR, DWMWA_COLOR_NONE,
+        DWMWA_WINDOW_CORNER_PREFERENCE, DWMWCP_DONOTROUND,
+    };
+    use windows_sys::Win32::UI::WindowsAndMessaging::{
+        FindWindowW, GetWindowLongPtrW, SetWindowLongPtrW, GWL_EXSTYLE, WS_EX_NOACTIVATE,
+    };
+    let title: Vec<u16> = "tokenwatch overlay\0".encode_utf16().collect();
+    unsafe {
+        let hwnd = FindWindowW(std::ptr::null(), title.as_ptr());
+        if hwnd.is_null() {
+            return 0;
+        }
+        let corner = DWMWCP_DONOTROUND;
+        DwmSetWindowAttribute(
+            hwnd,
+            DWMWA_WINDOW_CORNER_PREFERENCE as u32,
+            &corner as *const _ as *const _,
+            std::mem::size_of_val(&corner) as u32,
+        );
+        let none = DWMWA_COLOR_NONE;
+        DwmSetWindowAttribute(
+            hwnd,
+            DWMWA_BORDER_COLOR as u32,
+            &none as *const _ as *const _,
+            std::mem::size_of_val(&none) as u32,
+        );
+        let ex = GetWindowLongPtrW(hwnd, GWL_EXSTYLE);
+        SetWindowLongPtrW(hwnd, GWL_EXSTYLE, ex | WS_EX_NOACTIVATE as isize);
+        hwnd as isize
+    }
+}
+
+#[cfg(not(windows))]
+fn native_style() -> isize {
+    1
+}
+
+/// Restrict the window's visible/clickable area to a rounded rectangle
+/// (left, top, right, bottom, corner diameter) in physical pixels.
+#[cfg(windows)]
+fn set_region(hwnd: isize, [l, t, r, b, d]: [i32; 5]) -> bool {
+    use windows_sys::Win32::Graphics::Gdi::{CreateRoundRectRgn, SetWindowRgn};
+    if hwnd == 0 {
+        return false;
+    }
+    unsafe {
+        // +1: the right/bottom edges of a GDI region are exclusive.
+        let rgn = CreateRoundRectRgn(l, t, r + 1, b + 1, d, d);
+        if rgn.is_null() {
+            return false;
+        }
+        // The system takes ownership of the region on success. No redraw:
+        // letting Windows repaint would flash its default (white) background
+        // in the newly exposed strip before our next frame is presented.
+        SetWindowRgn(hwnd as _, rgn, 0) != 0
+    }
+}
+
+#[cfg(not(windows))]
+fn set_region(_: isize, _: [i32; 5]) -> bool {
+    true
+}
+
+/// Cursor position relative to the window's top-left, in physical pixels.
+#[cfg(windows)]
+fn cursor_in_window(hwnd: isize) -> Option<(f32, f32)> {
+    use windows_sys::Win32::Foundation::{POINT, RECT};
+    use windows_sys::Win32::UI::WindowsAndMessaging::{GetCursorPos, GetWindowRect};
+    if hwnd == 0 {
+        return None;
+    }
+    unsafe {
+        let mut pt = POINT { x: 0, y: 0 };
+        let mut rc = RECT { left: 0, top: 0, right: 0, bottom: 0 };
+        if GetCursorPos(&mut pt) == 0 || GetWindowRect(hwnd as _, &mut rc) == 0 {
+            return None;
+        }
+        Some(((pt.x - rc.left) as f32, (pt.y - rc.top) as f32))
+    }
+}
+
+#[cfg(not(windows))]
+fn cursor_in_window(_: isize) -> Option<(f32, f32)> {
+    None
+}
+
+/// "Weekly Fable" -> "week (Fable)", "5-hour" -> "5h", for the tight overlay.
+fn short_window(name: &str) -> String {
+    match name {
+        "5-hour" => "5h".into(),
+        "Weekly" => "week".into(),
+        n if n.starts_with("Weekly ") => format!("week · {}", &n[7..]),
+        n => n.to_lowercase(),
+    }
+}

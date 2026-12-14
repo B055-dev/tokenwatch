@@ -1,0 +1,31 @@
+[package]
+name = "tokenwatch"
+version = "0.1.0"
+edition = "2024"
+description = "Live token usage, cost and plan limits for Claude Code and Codex, in a small native app"
+license = "MIT"
+readme = "README.md"
+keywords = ["claude", "codex", "tokens", "usage", "egui"]
+categories = ["command-line-utilities", "development-tools"]
+
+[dependencies]
+chrono = "0.4.46"
+dirs = "7.0.0"
+eframe = { version = "0.38.0", default-features = false, features = ["accesskit", "clipboard", "default_fonts", "glow", "links", "wayland", "x11"] }
+memchr = "2.8.4"
+serde = { version = "1.0.230", features = ["derive"] }
+serde_json = { version = "1.0.157", features = ["preserve_order"] }
+ureq = "3.6.0"
+walkdir = "2"
+
+[target."cfg(windows)".dependencies]
+windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_Graphics_Dwm", "Win32_Graphics_Gdi", "Win32_Security", "Win32_System_Console", "Win32_System_Registry", "Win32_System_Threading", "Win32_UI_WindowsAndMessaging"] }
+
+# System tray (Windows and macOS; Linux builds skip the tray to avoid a GTK dependency).
+[target.'cfg(not(target_os = "linux"))'.dependencies]
+tray-icon = "0.28"
+
+[profile.release]
+lto = "thin"
+codegen-units = 1
+strip = true
