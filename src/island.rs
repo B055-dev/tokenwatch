@@ -40,6 +40,11 @@ pub struct Island {
     chosen_changed: AtomicBool,
 }
 
+/// The native window is looked up by title, so a demo copy needs its own.
+fn title() -> &'static str {
+    if crate::demo::on() { "tokenwatch overlay (demo)" } else { "tokenwatch overlay" }
+}
+
 fn id() -> ViewportId {
     ViewportId::from_hash_of("tokenwatch-island")
 }
@@ -101,7 +106,7 @@ impl Island {
 
 pub fn show(ctx: &egui::Context, island: &Arc<Island>) {
     let builder = ViewportBuilder::default()
-        .with_title("tokenwatch overlay")
+        .with_title(title())
         .with_decorations(false)
         .with_always_on_top()
         .with_taskbar(false)
@@ -509,7 +514,7 @@ fn native_style() -> isize {
     use windows_sys::Win32::UI::WindowsAndMessaging::{
         FindWindowW, GetWindowLongPtrW, SetWindowLongPtrW, GWL_EXSTYLE, WS_EX_NOACTIVATE,
     };
-    let title: Vec<u16> = "tokenwatch overlay\0".encode_utf16().collect();
+    let title: Vec<u16> = title().encode_utf16().chain(std::iter::once(0)).collect();
     unsafe {
         let hwnd = FindWindowW(std::ptr::null(), title.as_ptr());
         if hwnd.is_null() {

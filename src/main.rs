@@ -3,6 +3,7 @@
 mod autostart;
 mod claude_link;
 mod claude_usage;
+mod demo;
 mod island;
 mod pricing;
 mod single_instance;
@@ -86,7 +87,7 @@ fn main() -> eframe::Result {
         return Ok(());
     }
     // A second launch just brings the running copy forward.
-    if !single_instance::acquire() {
+    if !demo::on() && !single_instance::acquire() {
         return Ok(());
     }
     let prefs = Prefs::load();
@@ -221,12 +222,18 @@ impl Prefs {
         dirs::data_local_dir().map(|d| d.join("tokenwatch").join("prefs.json"))
     }
     fn load() -> Self {
+        if demo::on() {
+            return demo::prefs();
+        }
         Self::path()
             .and_then(|p| std::fs::read(p).ok())
             .and_then(|b| serde_json::from_slice(&b).ok())
             .unwrap_or_default()
     }
     pub fn save(&self) {
+        if demo::on() {
+            return;
+        }
         if let Some(p) = Self::path() {
             if let Some(d) = p.parent() {
                 let _ = std::fs::create_dir_all(d);
@@ -272,12 +279,13 @@ pub struct App {
 impl App {
     fn new(ctx: &egui::Context, prefs: Prefs, start_hidden: bool) -> Self {
         theme::apply(ctx);
-        let snap = Arc::new(Mutex::new(Snapshot::default()));
+        let start = if demo::on() { demo::snapshot() } else { Snapshot::default() };
+        let snap = Arc::new(Mutex::new(start));
         let pricing = Arc::new(Mutex::new(None));
         let api_enabled = Arc::new(AtomicBool::new(prefs.claude_api));
 
         // Claude usage endpoint poller (only does anything while opted in).
-        {
+        if !demo::on() {
             let snap = snap.clone();
             let ctx = ctx.clone();
             let enabled = api_enabled.clone();
@@ -363,7 +371,7 @@ impl App {
             });
         }
 
-        {
+        if !demo::on() {
             let snap = snap.clone();
             let ctx = ctx.clone();
             std::thread::spawn(move || {
@@ -407,7 +415,7 @@ impl App {
         }
 
         let mut app = App {
-            range: Range::Today,
+            range: if demo::on() { Range::Month } else { Range::Today },
             filter: Filter::Both,
             cache: AggCache::default(),
             confirm_connect: false,
@@ -429,7 +437,7 @@ impl App {
         };
         app.set_tray(ctx, app.prefs.tray);
         app.island.set_chosen(app.prefs.overlay_limit.clone());
-        {
+        if !demo::on() {
             // A second launch asks us to show the window.
             let queue = app.tray_queue.clone();
             let ctx = ctx.clone();

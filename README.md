@@ -4,6 +4,10 @@ Live token usage, estimated cost and plan limits for **Claude Code** and **Codex
 
 Like [`ccusage`](https://github.com/ryoppippi/ccusage), but with a GUI. Written in Rust with [egui](https://github.com/emilk/egui).
 
+![The tokenwatch window, showing token totals, plan limits and daily activity](docs/main.png)
+
+<sub>Screenshots use made-up sample data.</sub>
+
 ## Features
 
 - **Live usage:** tokens, cost, requests and burn rate, read from the logs both tools already write. Filter by tool and by today, 7 days, 30 days or all time.
@@ -75,6 +79,8 @@ Claude limits need one extra step, because Claude Code doesn't write them to its
 </details>
 
 ## Overlay
+
+![The overlay collapsed into a small pill, and expanded with usage by tool](docs/overlay.png)
 
 Turn it on with the **Overlay** button. The pill shows today's tokens, the cost and one limit. Hover it for a breakdown by tool, with reset times.
 
@@ -152,6 +158,7 @@ cargo clippy
 |---|---|
 | `TOKENWATCH_ISLAND_EXPANDED=1` | Keeps the overlay expanded |
 | `TOKENWATCH_ISLAND_CYCLE=1` | Expands and collapses the overlay every 0.8 seconds |
+| `TOKENWATCH_DEMO=1` | Shows made-up usage instead of yours, for screenshots. Saves no preferences, and can run next to your normal copy. |
 | `TOKENWATCH_SHOW_COPIED=1` | Keeps the copy button in its "Copied" state |
 
 </details>
