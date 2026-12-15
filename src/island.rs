@@ -15,7 +15,7 @@ use eframe::egui::{
     self, emath::easing, Align2, Color32, CornerRadius, Pos2, Rect, Sense, Shape, Stroke,
     Ui, Vec2, ViewportBuilder, ViewportCommand, ViewportId,
 };
-use std::sync::atomic::{AtomicBool, AtomicIsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicIsize, AtomicU32, Ordering};
 use std::sync::{Arc, Mutex};
 
 const MARGIN: f32 = 2.0;
@@ -33,6 +33,11 @@ pub struct Island {
     region: Mutex<Option<[i32; 5]>>,
     last_pill: Mutex<Option<Rect>>,
     close: AtomicBool,
+    /// Bumped on every reset so a reopened overlay starts collapsed.
+    epoch: AtomicU32,
+    /// Limit chosen for the gauge (`Limit::key`), None = auto.
+    chosen: Mutex<Option<String>>,
+    chosen_changed: AtomicBool,
 }
 
 fn id() -> ViewportId {
@@ -59,19 +64,38 @@ impl Island {
             region: Mutex::new(None),
             last_pill: Mutex::new(None),
             close: AtomicBool::new(false),
+            epoch: AtomicU32::new(0),
+            chosen: Mutex::new(None),
+            chosen_changed: AtomicBool::new(false),
         }
     }
 
+    /// Set from the app (prefs, main window, settings).
+    pub fn set_chosen(&self, key: Option<String>) {
+        *self.chosen.lock().unwrap() = key;
+    }
+
+    /// A limit was clicked in the overlay itself: returns the new choice.
+    pub fn take_chosen_change(&self) -> Option<Option<String>> {
+        self.chosen_changed
+            .swap(false, Ordering::SeqCst)
+            .then(|| self.chosen.lock().unwrap().clone())
+    }
+
     pub fn take_close_request(&self) -> bool {
-        if self.close.swap(false, Ordering::SeqCst) {
-            self.placed.store(false, Ordering::SeqCst);
-            self.styled.store(false, Ordering::SeqCst);
-            self.hwnd.store(0, Ordering::SeqCst);
-            *self.region.lock().unwrap() = None;
-            true
-        } else {
-            false
-        }
+        self.close.swap(false, Ordering::SeqCst)
+    }
+
+    /// Forget everything tied to the current OS window. Each time the overlay
+    /// is turned on it gets a new window, which must be placed, styled and
+    /// clipped from scratch.
+    pub fn reset(&self) {
+        self.placed.store(false, Ordering::SeqCst);
+        self.styled.store(false, Ordering::SeqCst);
+        self.hwnd.store(0, Ordering::SeqCst);
+        *self.region.lock().unwrap() = None;
+        *self.last_pill.lock().unwrap() = None;
+        self.epoch.fetch_add(1, Ordering::SeqCst);
     }
 }
 
@@ -87,13 +111,20 @@ pub fn show(ctx: &egui::Context, island: &Arc<Island>) {
     ctx.show_viewport_deferred(id(), builder, move |ui, _| isl.ui(ui));
 }
 
-fn place(ctx: &egui::Context) {
+/// Returns false if the monitor isn't known yet (try again next frame).
+fn place(ctx: &egui::Context) -> bool {
     let size = win_size(true);
     ctx.send_viewport_cmd(ViewportCommand::InnerSize(size));
-    if let Some(mon) = ctx.input(|i| i.viewport().monitor_size) {
-        let x = ((mon.x - size.x) / 2.0).round();
-        ctx.send_viewport_cmd(ViewportCommand::OuterPosition(Pos2::new(x, TOP_OFFSET)));
+    // On Windows `anchor` positions the window.
+    if cfg!(windows) {
+        return true;
     }
+    let Some(mon) = ctx.input(|i| i.viewport().monitor_size) else {
+        return false;
+    };
+    let x = ((mon.x - size.x) / 2.0).round();
+    ctx.send_viewport_cmd(ViewportCommand::OuterPosition(Pos2::new(x, TOP_OFFSET)));
+    true
 }
 
 fn lerp(a: f32, b: f32, t: f32) -> f32 {
@@ -105,8 +136,14 @@ impl Island {
         let ctx = ui.ctx().clone();
         ctx.request_repaint_after(std::time::Duration::from_secs(1));
 
-        if !self.placed.swap(true, Ordering::SeqCst) {
-            place(&ctx);
+        // The window can also be replaced without a toggle; never keep using a
+        // handle that no longer exists.
+        let h = self.hwnd.load(Ordering::SeqCst);
+        if h != 0 && !window_exists(h) {
+            self.reset();
+        }
+        if !self.placed.load(Ordering::SeqCst) && place(&ctx) {
+            self.placed.store(true, Ordering::SeqCst);
         }
         if !self.styled.load(Ordering::SeqCst) {
             let h = native_style();
@@ -115,6 +152,8 @@ impl Island {
                 self.styled.store(true, Ordering::SeqCst);
             }
         }
+
+        anchor(self.hwnd.load(Ordering::SeqCst), ctx.pixels_per_point());
 
         // ---- data ----
         let (events, generation, mut limits) = {
@@ -142,10 +181,8 @@ impl Island {
             .map(|e| e.total())
             .sum::<u64>()
             / 5;
-        let hottest = limits
-            .iter()
-            .max_by(|a, b| a.used_percent.total_cmp(&b.used_percent))
-            .cloned();
+        let chosen = self.chosen.lock().unwrap().clone();
+        let gauge = crate::usage::overlay_limit(&limits, chosen.as_deref()).cloned();
 
         // ---- hover / animation / window size ----
         // Hover = the real cursor is over the pill drawn last frame. Window
@@ -158,7 +195,9 @@ impl Island {
                 let ppp = ctx.pixels_per_point();
                 r.expand(1.0).contains(Pos2::new(x / ppp, y / ppp))
             }
-            (None, Some(r)) => ctx.input(|i| i.pointer.hover_pos()).is_some_and(|p| r.contains(p)),
+            // No cursor polling on this platform. (On Windows egui's pointer can
+            // be left over from a previous overlay window, so don't trust it.)
+            (None, Some(r)) if !cfg!(windows) => ctx.input(|i| i.pointer.hover_pos()).is_some_and(|p| r.contains(p)),
             _ => false,
         };
         let hovered = over_pill
@@ -169,7 +208,7 @@ impl Island {
             ctx.request_repaint();
         }
         let t = ctx.animate_bool_with_time_and_easing(
-            egui::Id::unique("island-t"),
+            egui::Id::unique(("island-t", self.epoch.load(Ordering::SeqCst))),
             hovered,
             0.32,
             easing::cubic_out,
@@ -185,7 +224,17 @@ impl Island {
         const PAD: f32 = 16.0;
         const DOT: f32 = 8.0; // dot diameter
         const DOT_GAP: f32 = 6.0;
-        let ring_w = if hottest.is_some() { 18.0 + 10.0 } else { 0.0 };
+        // Gauge: ring, then "Fable week 75%".
+        let g_gauge = gauge.as_ref().map(|l| {
+            (
+                painter.layout_no_wrap(l.short_label(), regular(12.5), MUTED),
+                painter.layout_no_wrap(format!("{:.0}%", l.used_percent), semibold(13.0), TEXT),
+            )
+        });
+        let ring_w = match &g_gauge {
+            Some((name, pct)) => 16.0 + 18.0 + 7.0 + name.size().x + 5.0 + pct.size().x,
+            None => 0.0,
+        };
         let collapsed_w = PAD
             + DOT + 8.0 + g_total.size().x + 5.0 + g_today.size().x
             + 16.0 + DOT + DOT_GAP + g_claude.size().x
@@ -247,8 +296,13 @@ impl Island {
             }
             x += 16.0;
             text(&mut x, g_cost, MUTED);
-            if let Some(l) = &hottest {
-                ring(&p, Pos2::new(pill.right() - PAD - 9.0, cy), 9.0, l, a_small);
+            if let (Some(l), Some((name, pct))) = (&gauge, g_gauge) {
+                x += 16.0;
+                ring(&p, Pos2::new(x + 9.0, cy), 9.0, l, a_small);
+                x += 18.0 + 7.0;
+                text(&mut x, name, MUTED);
+                x += 5.0;
+                text(&mut x, pct, TEXT);
             }
         }
 
@@ -292,7 +346,7 @@ impl Island {
             let max_of = |f: &dyn Fn(&&Limit) -> bool| {
                 limits.iter().filter(f).max_by(|a, b| a.used_percent.total_cmp(&b.used_percent))
             };
-            let shown: Vec<&Limit> = [
+            let mut shown: Vec<&Limit> = [
                 max_of(&|l| l.source == Source::Claude && l.window_minutes == 300),
                 max_of(&|l| l.source == Source::Claude && l.window_minutes != 300),
                 max_of(&|l| l.source == Source::Codex),
@@ -300,6 +354,17 @@ impl Island {
             .into_iter()
             .flatten()
             .collect();
+            // Make sure the chosen limit is visible, in its usual slot if possible.
+            if let Some(g) = limits.iter().find(|l| Some(l.key()) == chosen)
+                && !shown.iter().any(|l| l.key() == g.key()) {
+                    match shown.iter().position(|l| {
+                        l.source == g.source && (l.window_minutes == 300) == (g.window_minutes == 300)
+                    }) {
+                        Some(i) => shown[i] = g,
+                        None if shown.len() < 3 => shown.push(g),
+                        None => shown[2] = g,
+                    }
+                }
             if shown.is_empty() {
                 p.text(Pos2::new(left, y + 8.0), Align2::LEFT_CENTER, "No limit data yet", regular(12.0), c(SUBTLE));
             } else {
@@ -307,20 +372,31 @@ impl Island {
                 let w = (right - left - gap * (shown.len() as f32 - 1.0)) / shown.len() as f32;
                 for (i, l) in shown.iter().enumerate() {
                     let x0 = left + i as f32 * (w + gap);
-                    let tag = match l.source {
-                        Source::Claude => "Claude",
-                        Source::Codex => "Codex",
-                    };
+                    // Click a limit to show it in the collapsed gauge; click
+                    // the chosen one again to go back to auto.
+                    let is_chosen = chosen.as_deref() == Some(l.key().as_str());
+                    let cell = Rect::from_min_size(Pos2::new(x0 - 6.0, y - 10.0), Vec2::new(w + 12.0, 44.0));
+                    if a_big > 0.9 {
+                        let r = ui.interact(cell, egui::Id::unique(("island-limit", i)), Sense::click());
+                        if r.hovered() {
+                            ctx.set_cursor_icon(egui::CursorIcon::PointingHand);
+                            p.rect_filled(cell, 6, c(Color32::from_white_alpha(10)));
+                        }
+                        if r.clicked() {
+                            *self.chosen.lock().unwrap() = (!is_chosen).then(|| l.key());
+                            self.chosen_changed.store(true, Ordering::SeqCst);
+                            ctx.request_repaint_of(ViewportId::ROOT);
+                        }
+                    }
+                    if is_chosen {
+                        p.rect_stroke(cell, 6, Stroke::new(1.0, c(BORDER)), egui::StrokeKind::Inside);
+                    }
                     p.text(
                         Pos2::new(x0, y),
                         Align2::LEFT_CENTER,
-                        match l.name.strip_prefix("Weekly ") {
-                            // Model-specific weekly caps: the model name says enough.
-                            Some(model) => format!("{model} week"),
-                            None => format!("{tag} {}", short_window(&l.name)),
-                        },
+                        l.short_label(),
                         regular(11.5),
-                        c(MUTED),
+                        c(if is_chosen { TEXT } else { MUTED }),
                     );
                     p.text(
                         Pos2::new(x0 + w, y),
@@ -490,6 +566,45 @@ fn set_region(_: isize, _: [i32; 5]) -> bool {
     true
 }
 
+#[cfg(windows)]
+fn window_exists(hwnd: isize) -> bool {
+    unsafe { windows_sys::Win32::UI::WindowsAndMessaging::IsWindow(hwnd as _) != 0 }
+}
+
+#[cfg(not(windows))]
+fn window_exists(_: isize) -> bool {
+    true
+}
+
+/// Keep the window at the top-center of the primary monitor, whichever
+/// monitor Windows opened it on and even if the resolution changes.
+#[cfg(windows)]
+fn anchor(hwnd: isize, ppp: f32) {
+    use windows_sys::Win32::Foundation::RECT;
+    use windows_sys::Win32::UI::WindowsAndMessaging::{
+        GetSystemMetrics, GetWindowRect, SetWindowPos, SM_CXSCREEN, SWP_NOACTIVATE, SWP_NOSIZE,
+        SWP_NOZORDER,
+    };
+    if hwnd == 0 {
+        return;
+    }
+    unsafe {
+        let mut rc = RECT { left: 0, top: 0, right: 0, bottom: 0 };
+        if GetWindowRect(hwnd as _, &mut rc) == 0 {
+            return;
+        }
+        let x = (GetSystemMetrics(SM_CXSCREEN) - (rc.right - rc.left)) / 2;
+        let y = (TOP_OFFSET * ppp).round() as i32;
+        if (rc.left, rc.top) != (x, y) {
+            let flags = SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE;
+            SetWindowPos(hwnd as _, std::ptr::null_mut(), x, y, 0, 0, flags);
+        }
+    }
+}
+
+#[cfg(not(windows))]
+fn anchor(_: isize, _: f32) {}
+
 /// Cursor position relative to the window's top-left, in physical pixels.
 #[cfg(windows)]
 fn cursor_in_window(hwnd: isize) -> Option<(f32, f32)> {
@@ -513,12 +628,3 @@ fn cursor_in_window(_: isize) -> Option<(f32, f32)> {
     None
 }
 
-/// "Weekly Fable" -> "week (Fable)", "5-hour" -> "5h", for the tight overlay.
-fn short_window(name: &str) -> String {
-    match name {
-        "5-hour" => "5h".into(),
-        "Weekly" => "week".into(),
-        n if n.starts_with("Weekly ") => format!("week · {}", &n[7..]),
-        n => n.to_lowercase(),
-    }
-}

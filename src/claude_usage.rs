@@ -11,6 +11,9 @@ use chrono::{DateTime, Local, Utc};
 use serde_json::Value;
 use std::path::PathBuf;
 
+/// How often to ask for limits while things are working.
+pub const POLL_SECS: u64 = 180;
+
 const URL: &str = "https://api.anthropic.com/api/oauth/usage";
 
 #[derive(Clone, Debug)]
@@ -18,6 +21,8 @@ pub enum Status {
     Ok,
     NotSignedIn,
     Expired,
+    /// HTTP 429. Carries the server's Retry-After, in seconds, if it sent one.
+    RateLimited(Option<u64>),
     Failed(String),
 }
 
@@ -26,6 +31,8 @@ pub struct Fetch {
     pub status: Status,
     pub limits: Vec<Limit>,
     pub fetched_at: DateTime<Local>,
+    /// When the next request is scheduled (set by the poller).
+    pub next_at: Option<DateTime<Local>>,
 }
 
 fn credentials_path() -> Option<PathBuf> {
@@ -66,11 +73,16 @@ pub fn fetch_raw() -> Result<Value, Status> {
         .call()
         .map_err(|e| Status::Failed(format!("network error: {e}")))?;
     let code = resp.status().as_u16();
+    let retry_after = resp
+        .headers()
+        .get("retry-after")
+        .and_then(|v| v.to_str().ok())
+        .and_then(|v| v.trim().parse::<u64>().ok());
     let body = resp.body_mut().read_to_string().unwrap_or_default();
     match code {
         200 => serde_json::from_str(&body).map_err(|_| Status::Failed("unexpected response".into())),
         401 => Err(Status::Expired),
-        429 => Err(Status::Failed("rate limited, will retry".into())),
+        429 => Err(Status::RateLimited(retry_after)),
         c => Err(Status::Failed(format!("HTTP {c}"))),
     }
 }
@@ -158,7 +170,71 @@ pub fn parse(v: &Value) -> Vec<Limit> {
 pub fn fetch() -> Fetch {
     let now = Local::now();
     match fetch_raw() {
-        Ok(v) => Fetch { status: Status::Ok, limits: parse(&v), fetched_at: now },
-        Err(status) => Fetch { status, limits: Vec::new(), fetched_at: now },
+        Ok(v) => Fetch { status: Status::Ok, limits: parse(&v), fetched_at: now, next_at: None },
+        Err(status) => Fetch { status, limits: Vec::new(), fetched_at: now, next_at: None },
     }
+}
+
+// ---- persisted schedule --------------------------------------------------
+// The last good limits and the next allowed request time survive restarts, so
+// relaunching the app (or starting it at sign-in) never skips a backoff.
+
+fn state_path() -> Option<PathBuf> {
+    dirs::data_local_dir().map(|d| d.join("tokenwatch").join("claude_usage.json"))
+}
+
+pub struct Saved {
+    pub limits: Vec<Limit>,
+    pub fetched_at: Option<DateTime<Local>>,
+    pub not_before: DateTime<Local>,
+    pub strikes: u32,
+}
+
+pub fn save_state(limits: &[Limit], fetched_at: Option<DateTime<Local>>, not_before: DateTime<Local>, strikes: u32) {
+    let Some(p) = state_path() else { return };
+    let v = serde_json::json!({
+        "fetched_at": fetched_at.map(|t| t.to_rfc3339()),
+        "not_before": not_before.to_rfc3339(),
+        "strikes": strikes,
+        "limits": limits.iter().map(|l| serde_json::json!({
+            "name": l.name,
+            "window_minutes": l.window_minutes,
+            "used_percent": l.used_percent,
+            "resets_at": l.resets_at.map(|t| t.to_rfc3339()),
+        })).collect::<Vec<_>>(),
+    });
+    if let Some(d) = p.parent() {
+        let _ = std::fs::create_dir_all(d);
+    }
+    let _ = std::fs::write(p, v.to_string());
+}
+
+pub fn load_state() -> Option<Saved> {
+    let v: Value = serde_json::from_slice(&std::fs::read(state_path()?).ok()?).ok()?;
+    let time = |v: Option<&Value>| parse_time(v);
+    let fetched_at = time(v.get("fetched_at"));
+    let limits = v
+        .get("limits")
+        .and_then(Value::as_array)
+        .map(|a| {
+            a.iter()
+                .filter_map(|l| {
+                    Some(Limit {
+                        source: Source::Claude,
+                        name: l.get("name")?.as_str()?.to_string(),
+                        window_minutes: l.get("window_minutes")?.as_u64()?,
+                        used_percent: l.get("used_percent")?.as_f64()?,
+                        resets_at: time(l.get("resets_at")),
+                        seen_at: fetched_at,
+                    })
+                })
+                .collect()
+        })
+        .unwrap_or_default();
+    Some(Saved {
+        limits,
+        fetched_at,
+        not_before: time(v.get("not_before"))?,
+        strikes: v.get("strikes").and_then(Value::as_u64).unwrap_or(0) as u32,
+    })
 }

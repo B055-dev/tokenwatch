@@ -206,11 +206,13 @@ pub struct Prefs {
     pub claude_api: bool,
     /// Show a tray icon; closing or minimizing the window hides it there.
     pub tray: bool,
+    /// Limit shown in the overlay gauge (`Limit::key`); None = closest to running out.
+    pub overlay_limit: Option<String>,
 }
 
 impl Default for Prefs {
     fn default() -> Self {
-        Prefs { overlay: false, claude_api: false, tray: true }
+        Prefs { overlay: false, claude_api: false, tray: true, overlay_limit: None }
     }
 }
 
@@ -280,28 +282,76 @@ impl App {
             let ctx = ctx.clone();
             let enabled = api_enabled.clone();
             std::thread::spawn(move || {
-                let mut next = std::time::Instant::now();
+                use claude_usage::Status;
+                // Resume the saved schedule: never request earlier than allowed,
+                // even across restarts, and show the last good values meanwhile.
+                let saved = claude_usage::load_state();
+                let mut not_before = saved.as_ref().map_or(Local::now(), |s| s.not_before);
+                // Consecutive rate-limit / error responses, for backoff.
+                let mut strikes: u32 = saved.as_ref().map_or(0, |s| s.strikes);
+                let mut last_good: Option<(Vec<Limit>, DateTime<Local>)> = saved
+                    .and_then(|s| Some((s.limits, s.fetched_at?)))
+                    .filter(|(l, _)| !l.is_empty());
+                let mut shown_saved = false;
                 loop {
                     if !enabled.load(Ordering::SeqCst) {
                         snap.lock().unwrap().claude_api = None;
-                        next = std::time::Instant::now();
-                    } else if std::time::Instant::now() >= next {
-                        let f = claude_usage::fetch();
-                        let wait = match f.status {
-                            claude_usage::Status::Ok => 90,
-                            claude_usage::Status::Failed(_) => 300,
-                            _ => 30, // signed out / expired: re-check the file soon
+                        shown_saved = false;
+                    } else if Local::now() < not_before {
+                        if !shown_saved {
+                            shown_saved = true;
+                            let (limits, at) = last_good.clone().unwrap_or((Vec::new(), Local::now()));
+                            snap.lock().unwrap().claude_api = Some(claude_usage::Fetch {
+                                // Still inside a backoff from an earlier run.
+                                status: if strikes > 0 { Status::RateLimited(None) } else { Status::Ok },
+                                limits,
+                                fetched_at: at,
+                                next_at: Some(not_before),
+                            });
+                            ctx.request_repaint();
+                        }
+                    } else {
+                        let mut f = claude_usage::fetch();
+                        let backoff = |strikes: u32| (300u64 << strikes.min(3)).min(1800);
+                        let wait = match &f.status {
+                            Status::Ok => {
+                                strikes = 0;
+                                claude_usage::POLL_SECS
+                            }
+                            // Honor the server's Retry-After, else 5, 10, 20, 30 min.
+                            Status::RateLimited(after) => {
+                                let w = after.unwrap_or(0).max(backoff(strikes));
+                                strikes += 1;
+                                w
+                            }
+                            Status::Failed(_) => {
+                                let w = backoff(strikes);
+                                strikes += 1;
+                                w
+                            }
+                            // Re-checks the credentials file first, so usually no request.
+                            Status::NotSignedIn | Status::Expired => 120,
                         };
-                        next = std::time::Instant::now() + std::time::Duration::from_secs(wait);
+                        not_before = Local::now() + Duration::seconds(wait as i64);
+                        f.next_at = Some(not_before);
+                        if matches!(f.status, Status::Ok) && !f.limits.is_empty() {
+                            last_good = Some((f.limits.clone(), f.fetched_at));
+                        }
+                        let (good, at) = match &last_good {
+                            Some((l, t)) => (l.as_slice(), Some(*t)),
+                            None => (&[][..], None),
+                        };
+                        claude_usage::save_state(good, at, not_before, strikes);
                         let mut s = snap.lock().unwrap();
                         // Keep the last good numbers through transient failures.
-                        let keep = matches!(f.status, claude_usage::Status::Failed(_));
+                        let keep = matches!(f.status, Status::Failed(_) | Status::RateLimited(_));
                         let prev = s.claude_api.take();
                         s.claude_api = Some(match (keep, prev) {
                             (true, Some(p)) if !p.limits.is_empty() => claude_usage::Fetch {
                                 status: f.status,
                                 limits: p.limits,
                                 fetched_at: p.fetched_at,
+                                next_at: f.next_at,
                             },
                             _ => f,
                         });
@@ -378,6 +428,7 @@ impl App {
             autostart: autostart::is_enabled(),
         };
         app.set_tray(ctx, app.prefs.tray);
+        app.island.set_chosen(app.prefs.overlay_limit.clone());
         {
             // A second launch asks us to show the window.
             let queue = app.tray_queue.clone();
@@ -412,8 +463,16 @@ impl App {
         }
     }
 
+    /// Choose the limit the overlay gauge shows (None = automatic).
+    pub fn set_overlay_limit(&mut self, key: Option<String>) {
+        self.island.set_chosen(key.clone());
+        self.prefs.overlay_limit = key;
+        self.prefs.save();
+    }
+
     pub fn set_overlay(&mut self, on: bool) {
         self.prefs.overlay = on;
+        self.island.reset();
         self.prefs.save();
         if let Some(t) = &self.tray {
             t.set_overlay_checked(on);
@@ -598,6 +657,10 @@ impl eframe::App for App {
         if self.prefs.overlay {
             island::show(ctx, &self.island);
         }
+        if let Some(key) = self.island.take_chosen_change() {
+            self.prefs.overlay_limit = key;
+            self.prefs.save();
+        }
         if self.island.take_close_request() {
             self.set_overlay(false);
         }
@@ -702,8 +765,14 @@ fn print_summary() {
     let now = Local::now();
     let agg = AggCache::default().get(&s.events, 1, Range::Today, Filter::Both, &pricing, now);
     let claude = if Prefs::load().claude_api {
-        let f = claude_usage::fetch();
-        Some(ClaudeLimits { limits: f.limits, updated_at: Some(f.fetched_at) })
+        // Use the app's last saved values rather than spending a request.
+        match claude_usage::load_state().filter(|s| !s.limits.is_empty()) {
+            Some(s) => Some(ClaudeLimits { limits: s.limits, updated_at: s.fetched_at }),
+            None => {
+                let f = claude_usage::fetch();
+                Some(ClaudeLimits { limits: f.limits, updated_at: Some(f.fetched_at) })
+            }
+        }
     } else {
         claude_link::read_limits()
     };

@@ -380,7 +380,7 @@ pub fn draw(app: &mut App, root: &mut Ui, v: &View) {
             });
         });
     connect_modal(app, root.ctx());
-    settings_modal(app, root.ctx());
+    settings_modal(app, root.ctx(), v);
 }
 
 fn header(app: &mut App, ui: &mut Ui, v: &View) {
@@ -548,7 +548,7 @@ fn limits(app: &mut App, ui: &mut Ui, v: &View) {
             let claude = v.claude_limits.filter(|c| !c.limits.is_empty());
             if let Some(c) = claude {
                 for l in &c.limits {
-                    limit_row(ui, l, v.now);
+                    limit_row(app, ui, l, v.now);
                 }
             } else if api_on {
                 let msg = match v.claude_api.map(|f| &f.status) {
@@ -560,7 +560,14 @@ fn limits(app: &mut App, ui: &mut Ui, v: &View) {
                     Some(Status::Expired) => {
                         "Claude login expired: run `claude` in a terminal to renew it".into()
                     }
-                    Some(Status::Failed(e)) => format!("Couldn't reach Claude ({e})"),
+                    Some(Status::RateLimited(_)) => format!(
+                        "Claude is rate-limiting usage checks, retrying {}",
+                        retry_text(v.claude_api.and_then(|f| f.next_at), v.now)
+                    ),
+                    Some(Status::Failed(e)) => format!(
+                        "Couldn't reach Claude ({e}), retrying {}",
+                        retry_text(v.claude_api.and_then(|f| f.next_at), v.now)
+                    ),
                 };
                 placeholder_row(ui, Source::Claude, &msg, None);
             } else if link == Some(LinkState::Connected) {
@@ -582,23 +589,57 @@ fn limits(app: &mut App, ui: &mut Ui, v: &View) {
                 }
             }
             // A transient failure while showing older numbers.
-            if let Some(Status::Failed(e)) = v.claude_api.map(|f| &f.status)
-                && claude.is_some() {
-                    ui.label(muted(format!("Claude: couldn't refresh ({e}), showing last values"), 12.0));
+            if claude.is_some() {
+                let retry = retry_text(v.claude_api.and_then(|f| f.next_at), v.now);
+                match v.claude_api.map(|f| &f.status) {
+                    Some(Status::RateLimited(_)) => {
+                        ui.label(muted(
+                            format!("Claude is rate-limiting usage checks. Showing the last values, retrying {retry}."),
+                            12.0,
+                        ));
+                    }
+                    Some(Status::Failed(e)) => {
+                        ui.label(muted(
+                            format!("Claude: couldn't refresh ({e}). Showing the last values, retrying {retry}."),
+                            12.0,
+                        ));
+                    }
+                    _ => {}
                 }
+            }
         }
         if app.filter.allows(Source::Codex) {
             if v.codex_limits.is_empty() {
                 placeholder_row(ui, Source::Codex, "No limit data yet", None);
             }
             for l in v.codex_limits {
-                limit_row(ui, l, v.now);
+                limit_row(app, ui, l, v.now);
             }
+        }
+        if app.prefs.overlay && (!v.codex_limits.is_empty() || v.claude_limits.is_some()) {
+            let all = all_limits(v);
+            let shown = crate::usage::overlay_limit(&all, app.prefs.overlay_limit.as_deref());
+            let text = match (shown, app.prefs.overlay_limit.is_some()) {
+                (Some(l), true) => format!("Overlay shows {}. Click a limit to change it.", l.short_label()),
+                (Some(l), false) => format!(
+                    "Overlay shows the limit closest to running out ({}). Click a limit to pin it.",
+                    l.short_label()
+                ),
+                (None, _) => String::new(),
+            };
+            ui.label(muted(text, 12.0));
         }
         if let Some((msg, err)) = &app.notice {
             ui.label(RichText::new(msg).font(regular(12.0)).color(if *err { RED } else { MUTED }));
         }
     });
+}
+
+/// Every current limit, Claude first.
+fn all_limits(v: &View) -> Vec<Limit> {
+    let mut all: Vec<Limit> = v.claude_limits.map(|c| c.limits.clone()).unwrap_or_default();
+    all.extend(v.codex_limits.iter().cloned());
+    all
 }
 
 fn row_label(ui: &mut Ui, src: Source, name: &str) {
@@ -611,7 +652,45 @@ fn row_label(ui: &mut Ui, src: Source, name: &str) {
     });
 }
 
-fn limit_row(ui: &mut Ui, l: &Limit, now: DateTime<Local>) {
+/// "in 4m" / "shortly" for retry messages.
+fn retry_text(at: Option<DateTime<Local>>, now: DateTime<Local>) -> String {
+    match at.map(|t| (t - now).num_seconds()) {
+        Some(s) if s >= 90 => format!("in {}m", (s + 30) / 60),
+        Some(s) if s > 0 => format!("in {s}s"),
+        _ => "shortly".into(),
+    }
+}
+
+/// A limit row. Clicking it chooses it for the overlay gauge (again: auto).
+fn limit_row(app: &mut App, ui: &mut Ui, l: &Limit, now: DateTime<Local>) {
+    let key = l.key();
+    let chosen = app.prefs.overlay_limit.as_deref() == Some(key.as_str());
+    let bg = ui.painter().add(egui::Shape::Noop);
+    let row = ui.scope(|ui| limit_row_inner(ui, l, now)).response;
+    let cell = row.rect.expand2(Vec2::new(8.0, 3.0));
+    let resp = ui
+        .interact(cell, egui::Id::unique(("limit-row", &key)), Sense::click())
+        .on_hover_cursor(egui::CursorIcon::PointingHand)
+        .on_hover_text(if chosen {
+            "Shown in the overlay. Click to go back to automatic (the limit closest to running out)."
+        } else {
+            "Click to show this limit in the overlay"
+        });
+    if chosen || resp.hovered() {
+        let fill = if resp.hovered() { SURFACE_HI } else { SURFACE_HI.gamma_multiply(0.7) };
+        ui.painter().set(bg, egui::Shape::rect_filled(cell, 6, fill));
+    }
+    if chosen {
+        // Small marker on the left edge.
+        let m = Rect::from_min_size(cell.left_top() + Vec2::new(0.0, 5.0), Vec2::new(2.5, cell.height() - 10.0));
+        ui.painter().rect_filled(m, 1, TEXT);
+    }
+    if resp.clicked() {
+        app.set_overlay_limit((!chosen).then_some(key));
+    }
+}
+
+fn limit_row_inner(ui: &mut Ui, l: &Limit, now: DateTime<Local>) {
     let expired = l.resets_at.is_some_and(|r| r <= now);
     let pct = if expired { 0.0 } else { l.used_percent };
     let color = if pct >= 90.0 {
@@ -1026,7 +1105,7 @@ fn connect_modal(app: &mut App, ctx: &egui::Context) {
                 ui,
                 "Use my Claude Code login",
                 "Uses the login the Claude Code CLI saved on this computer to ask Anthropic \
-                 for your limits every 90 seconds (the same request /usage makes). Works in \
+                 for your limits every 3 minutes (the same request /usage makes). Works in \
                  any app. Your login is sent only to api.anthropic.com and never stored or \
                  renewed by tokenwatch. This endpoint isn't officially documented, so it \
                  could change.",
@@ -1115,7 +1194,7 @@ fn setting_row(ui: &mut Ui, title: &str, body: &str, on: bool, enabled: bool) ->
     clicked && enabled
 }
 
-fn settings_modal(app: &mut App, ctx: &egui::Context) {
+fn settings_modal(app: &mut App, ctx: &egui::Context, v: &View) {
     if !app.settings_open {
         return;
     }
@@ -1172,6 +1251,39 @@ fn settings_modal(app: &mut App, ctx: &egui::Context) {
             ) {
                 app.set_overlay(!app.prefs.overlay);
             }
+            ui.horizontal(|ui| {
+                ui.vertical(|ui| {
+                    ui.set_width(ui.available_width() - 190.0);
+                    ui.spacing_mut().item_spacing.y = 2.0;
+                    ui.label(RichText::new("Overlay gauge").font(semibold(13.5)));
+                    ui.label(muted("Which limit the collapsed overlay shows.", 12.0));
+                });
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    let all = all_limits(v);
+                    let mut pick = app.prefs.overlay_limit.clone();
+                    let current = match &pick {
+                        None => "Closest to running out".to_string(),
+                        Some(k) => all
+                            .iter()
+                            .find(|l| &l.key() == k)
+                            .map(|l| l.short_label())
+                            .unwrap_or_else(|| "Not available now".into()),
+                    };
+                    egui::ComboBox::from_id_salt("overlay-gauge")
+                        .width(180.0)
+                        .selected_text(current)
+                        .show_ui(ui, |ui| {
+                            ui.selectable_value(&mut pick, None, "Closest to running out");
+                            for l in &all {
+                                let label = format!("{}  ({:.0}%)", l.short_label(), l.used_percent);
+                                ui.selectable_value(&mut pick, Some(l.key()), label);
+                            }
+                        });
+                    if pick != app.prefs.overlay_limit {
+                        app.set_overlay_limit(pick);
+                    }
+                });
+            });
 
             ui.separator();
             let mut close = false;

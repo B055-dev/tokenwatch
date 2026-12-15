@@ -54,6 +54,36 @@ pub struct Limit {
     pub seen_at: Option<DateTime<Local>>,
 }
 
+impl Limit {
+    /// Stable id used to remember which limit the overlay shows.
+    pub fn key(&self) -> String {
+        format!("{}:{}", self.source.label(), self.name)
+    }
+
+    /// Compact label: "Claude 5h", "Claude week", "Fable week", "Codex week".
+    pub fn short_label(&self) -> String {
+        let tag = match self.source {
+            Source::Claude => "Claude",
+            Source::Codex => "Codex",
+        };
+        match self.name.as_str() {
+            "5-hour" => format!("{tag} 5h"),
+            "Weekly" => format!("{tag} week"),
+            // Model-specific weekly caps: the model name says enough.
+            n if n.starts_with("Weekly ") => format!("{} week", &n[7..]),
+            n => format!("{tag} {}", n.to_lowercase()),
+        }
+    }
+}
+
+/// The limit the overlay gauge shows: the chosen one if it's present,
+/// otherwise whichever is closest to running out.
+pub fn overlay_limit<'a>(limits: &'a [Limit], chosen: Option<&str>) -> Option<&'a Limit> {
+    chosen
+        .and_then(|k| limits.iter().find(|l| l.key() == k))
+        .or_else(|| limits.iter().max_by(|a, b| a.used_percent.total_cmp(&b.used_percent)))
+}
+
 pub fn window_name(minutes: u64) -> String {
     match minutes {
         m if m >= 10080 => "Weekly".into(),
