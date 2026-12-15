@@ -19,11 +19,14 @@ Like [`ccusage`](https://github.com/ryoppippi/ccusage), but with a GUI. Written 
 
 Get the file for your system from the [latest release](../../releases/latest):
 
-| System | File |
-|---|---|
-| Windows (x64) | `tokenwatch-windows-x64.exe` |
-| macOS (Apple silicon) | `tokenwatch-macos-arm64` |
-| Linux (x64) | `tokenwatch-linux-x64` |
+| System | File | Status |
+|---|---|---|
+| Windows (x64) | `tokenwatch-windows-x64.exe` | Tested on Windows 11 |
+| macOS (Apple silicon) | `tokenwatch-macos-arm64` | **Untested** |
+| Linux (x64) | `tokenwatch-linux-x64` | **Untested** |
+
+> [!WARNING]
+> The macOS and Linux versions have not been tested. They compile, but nobody has tried running them yet.
 
 It's a single file with no installer, so put it wherever you like. On macOS and Linux, make it executable first with `chmod +x`.
 
