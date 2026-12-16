@@ -6,6 +6,7 @@
 
 use std::sync::{Arc, Mutex};
 
+#[cfg_attr(target_os = "linux", allow(dead_code))]
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum Action {
     Show,
@@ -41,8 +42,9 @@ mod imp {
                 .map_err(|e| e.to_string())?;
 
             let icon_data = crate::theme::icon();
-            let icon = tray_icon::Icon::from_rgba(icon_data.rgba, icon_data.width, icon_data.height)
-                .map_err(|e| e.to_string())?;
+            let icon =
+                tray_icon::Icon::from_rgba(icon_data.rgba, icon_data.width, icon_data.height)
+                    .map_err(|e| e.to_string())?;
             let tray = TrayIconBuilder::new()
                 .with_tooltip("tokenwatch")
                 .with_icon(icon)
@@ -84,9 +86,18 @@ mod imp {
                     }
                 }));
             }
-            Ok(Tray { _icon: tray, overlay })
+            Ok(Tray {
+                _icon: tray,
+                overlay,
+            })
         }
 
+        pub fn set_usage(&self, label: &str) {
+            let text = format!("tokenwatch  {label}");
+            let _ = self._icon.set_tooltip(Some(text));
+            #[cfg(target_os = "macos")]
+            self._icon.set_title(Some(label));
+        }
         pub fn set_overlay_checked(&self, on: bool) {
             self.overlay.set_checked(on);
         }
@@ -111,6 +122,7 @@ mod imp {
         pub fn new(_: &egui::Context, _: Queue, _: bool) -> Result<Self, String> {
             Err("the tray isn't supported on Linux yet".into())
         }
+        pub fn set_usage(&self, _: &str) {}
         pub fn set_overlay_checked(&self, _: bool) {}
     }
 }

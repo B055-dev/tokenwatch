@@ -18,7 +18,6 @@ pub struct View<'a> {
     pub link: Option<LinkState>,
     pub last_scan: Option<DateTime<Local>>,
     pub now: DateTime<Local>,
-    pub claude_api: Option<&'a crate::claude_usage::Fetch>,
 }
 
 const GAP: f32 = 14.0;
@@ -39,12 +38,13 @@ pub fn fmt_tokens(n: u64) -> String {
 }
 
 pub fn fmt_cost(t: &Totals) -> String {
+    let suffix = if t.priced_count < t.count { "+" } else { "" };
     if !t.priced {
         "—".into()
     } else if t.cost >= 1000.0 {
-        format!("${}", group(t.cost.round() as u64))
+        format!("${}{suffix}", group(t.cost.round() as u64))
     } else {
-        format!("${:.2}", t.cost)
+        format!("${:.2}{suffix}", t.cost)
     }
 }
 
@@ -95,6 +95,7 @@ fn range_name(r: Range) -> &'static str {
         Range::Week => "Last 7 days",
         Range::Month => "Last 30 days",
         Range::All => "All time",
+        Range::Custom(..) => "Custom",
     }
 }
 
@@ -103,14 +104,21 @@ pub fn summary(range: Range, filter: Filter, v: &View) -> String {
     let a = v.agg;
     let mut out = String::new();
     let date = match range {
+        Range::Custom(a, b) => format!(" ({a} to {b})"),
         Range::Today => v.now.format(" (%a, %b %-d)").to_string(),
         _ => String::new(),
     };
-    out.push_str(&format!("**AI coding usage · {}**{date}\n", range_name(range)));
+    out.push_str(&format!(
+        "**AI coding usage · {}**{date}\n",
+        range_name(range)
+    ));
     out.push_str("```\n");
-    out.push_str(&format!("{:<13}{:>9}{:>11}{:>9}\n", "Tool", "Tokens", "Cost", "Reqs"));
+    out.push_str(&format!(
+        "{:<13}{:>9}{:>11}{:>9}\n",
+        "Tool", "Tokens", "Cost", "Reqs"
+    ));
     let mut rows = Vec::new();
-    for (src, t) in [(Source::Claude, &a.claude), (Source::Codex, &a.codex)] {
+    for (src, t) in tools(a) {
         if filter.allows(src) {
             rows.push((src.label(), t));
         }
@@ -138,9 +146,10 @@ pub fn summary(range: Range, filter: Filter, v: &View) -> String {
 
     let mut limits = Vec::new();
     if filter.allows(Source::Claude)
-        && let Some(c) = v.claude_limits {
-            limits.extend(c.limits.iter());
-        }
+        && let Some(c) = v.claude_limits
+    {
+        limits.extend(c.limits.iter());
+    }
     if filter.allows(Source::Codex) {
         limits.extend(v.codex_limits.iter());
     }
@@ -148,7 +157,11 @@ pub fn summary(range: Range, filter: Filter, v: &View) -> String {
         .into_iter()
         .filter(|l| l.resets_at.is_none_or(|r| r > v.now))
         .map(|l| {
-            let tag = if l.source == Source::Claude { "Claude" } else { "Codex" };
+            let tag = if l.source == Source::Claude {
+                "Claude"
+            } else {
+                "Codex"
+            };
             format!("{tag} {} {:.0}%", l.name.to_lowercase(), l.used_percent)
         })
         .collect();
@@ -168,10 +181,22 @@ pub fn summary(range: Range, filter: Filter, v: &View) -> String {
     out
 }
 
-fn source_color(s: Source) -> Color32 {
+fn tools(a: &Agg) -> Vec<(Source, &Totals)> {
+    let mut v = vec![(Source::Claude, &a.claude), (Source::Codex, &a.codex)];
+    if a.gemini.count > 0 {
+        v.push((Source::Gemini, &a.gemini));
+    }
+    if a.open.count > 0 {
+        v.push((Source::OpenCode, &a.open));
+    }
+    v
+}
+pub fn source_color(s: Source) -> Color32 {
     match s {
         Source::Claude => CLAUDE,
         Source::Codex => CODEX,
+        Source::Gemini => GREEN,
+        Source::OpenCode => AMBER,
     }
 }
 
@@ -230,7 +255,8 @@ fn segmented<T: PartialEq + Copy>(ui: &mut Ui, value: &mut T, opts: &[(T, &str)]
                     if on {
                         ui.painter().rect_filled(rect, 6, SURFACE_HI);
                     } else if resp.hovered() {
-                        ui.painter().rect_filled(rect, 6, Color32::from_white_alpha(4));
+                        ui.painter()
+                            .rect_filled(rect, 6, Color32::from_white_alpha(4));
                     }
                     let pos = rect.center() - galley.size() / 2.0;
                     ui.painter().galley(pos, galley, TEXT);
@@ -259,16 +285,20 @@ fn button(ui: &mut Ui, text: &str, primary: bool) -> Response {
     };
     ui.painter().rect_filled(rect, 7, fill);
     if !primary {
-        ui.painter().rect_stroke(rect, 7, Stroke::new(1.0, BORDER), StrokeKind::Inside);
+        ui.painter()
+            .rect_stroke(rect, 7, Stroke::new(1.0, BORDER), StrokeKind::Inside);
     }
-    ui.painter().galley(rect.center() - galley.size() / 2.0, galley, TEXT);
+    ui.painter()
+        .galley(rect.center() - galley.size() / 2.0, galley, TEXT);
     resp
 }
 
 /// "Copy summary" button that briefly turns into a drawn checkmark + "Copied".
 /// Keeps a fixed width so the header doesn't shift when the label changes.
 fn copy_button(ui: &mut Ui, copied: bool) -> Response {
-    let idle = ui.painter().layout_no_wrap("Copy summary".into(), semibold(12.5), TEXT);
+    let idle = ui
+        .painter()
+        .layout_no_wrap("Copy summary".into(), semibold(12.5), TEXT);
     let size = idle.size() + Vec2::new(24.0, 12.0);
     let (rect, resp) = ui.allocate_exact_size(size, Sense::click());
     let resp = resp.on_hover_cursor(egui::CursorIcon::PointingHand);
@@ -283,8 +313,18 @@ fn copy_button(ui: &mut Ui, copied: bool) -> Response {
         let cy = rect.center().y;
         let stroke = Stroke::new(1.8, GREEN);
         p.line_segment([Pos2::new(x0, cy), Pos2::new(x0 + 3.8, cy + 3.8)], stroke);
-        p.line_segment([Pos2::new(x0 + 3.8, cy + 3.8), Pos2::new(x0 + check_w, cy - 4.0)], stroke);
-        p.galley(Pos2::new(x0 + check_w + gap, cy - text.size().y / 2.0), text, GREEN);
+        p.line_segment(
+            [
+                Pos2::new(x0 + 3.8, cy + 3.8),
+                Pos2::new(x0 + check_w, cy - 4.0),
+            ],
+            stroke,
+        );
+        p.galley(
+            Pos2::new(x0 + check_w + gap, cy - text.size().y / 2.0),
+            text,
+            GREEN,
+        );
     } else {
         p.galley(rect.center() - idle.size() / 2.0, idle, TEXT);
     }
@@ -292,20 +332,27 @@ fn copy_button(ui: &mut Ui, copied: bool) -> Response {
 }
 
 fn toggle_button(ui: &mut Ui, text: &str, on: bool) -> Response {
-    let galley = ui.painter().layout_no_wrap(text.to_string(), semibold(12.5), TEXT);
+    let galley = ui
+        .painter()
+        .layout_no_wrap(text.to_string(), semibold(12.5), TEXT);
     let size = Vec2::new(galley.size().x + 38.0, galley.size().y + 12.0);
     let (rect, resp) = ui.allocate_exact_size(size, Sense::click());
     let resp = resp.on_hover_cursor(egui::CursorIcon::PointingHand);
     let fill = if resp.hovered() { TRACK } else { SURFACE_HI };
     ui.painter().rect_filled(rect, 7, fill);
-    ui.painter().rect_stroke(rect, 7, Stroke::new(1.0, BORDER), StrokeKind::Inside);
+    ui.painter()
+        .rect_stroke(rect, 7, Stroke::new(1.0, BORDER), StrokeKind::Inside);
     let c = Pos2::new(rect.left() + 15.0, rect.center().y);
     if on {
         ui.painter().circle_filled(c, 4.0, GREEN);
     } else {
         ui.painter().circle_stroke(c, 3.5, Stroke::new(1.2, MUTED));
     }
-    ui.painter().galley(Pos2::new(rect.left() + 26.0, rect.center().y - galley.size().y / 2.0), galley, TEXT);
+    ui.painter().galley(
+        Pos2::new(rect.left() + 26.0, rect.center().y - galley.size().y / 2.0),
+        galley,
+        TEXT,
+    );
     resp
 }
 
@@ -316,7 +363,10 @@ fn link_button(ui: &mut Ui, text: &str) -> Response {
     if resp.hovered() {
         let r = resp.rect;
         ui.painter().line_segment(
-            [Pos2::new(r.left(), r.bottom()), Pos2::new(r.right(), r.bottom())],
+            [
+                Pos2::new(r.left(), r.bottom()),
+                Pos2::new(r.right(), r.bottom()),
+            ],
             Stroke::new(1.0, MUTED),
         );
     }
@@ -331,8 +381,16 @@ fn logo(ui: &mut Ui, size: f32) {
     let b = rect.bottom() - size * 0.22;
     let x1 = rect.left() + size * 0.25;
     let x2 = rect.left() + size * 0.56;
-    p.rect_filled(Rect::from_min_max(Pos2::new(x1, b - size * 0.36), Pos2::new(x1 + w, b)), 2, CLAUDE);
-    p.rect_filled(Rect::from_min_max(Pos2::new(x2, b - size * 0.56), Pos2::new(x2 + w, b)), 2, CODEX);
+    p.rect_filled(
+        Rect::from_min_max(Pos2::new(x1, b - size * 0.36), Pos2::new(x1 + w, b)),
+        2,
+        CLAUDE,
+    );
+    p.rect_filled(
+        Rect::from_min_max(Pos2::new(x2, b - size * 0.56), Pos2::new(x2 + w, b)),
+        2,
+        CODEX,
+    );
 }
 
 fn grid<F: FnMut(&mut Ui, usize)>(ui: &mut Ui, n: usize, per_row: usize, mut f: F) {
@@ -359,32 +417,49 @@ fn grid<F: FnMut(&mut Ui, usize)>(ui: &mut Ui, n: usize, per_row: usize, mut f: 
 
 pub fn draw(app: &mut App, root: &mut Ui, v: &View) {
     egui::CentralPanel::default()
-        .frame(egui::Frame::new().fill(BG).inner_margin(Margin::symmetric(28, 20)))
+        .frame(
+            egui::Frame::new()
+                .fill(BG)
+                .inner_margin(Margin::symmetric(28, 20)),
+        )
         .show(root, |ui| {
             header(app, ui, v);
+            ui.add_space(10.);
+            report_controls(app, ui, v);
             ui.add_space(16.0);
-            egui::ScrollArea::vertical().auto_shrink(false).show(ui, |ui| {
-                ui.spacing_mut().item_spacing.y = GAP;
-                kpis(app, ui, v);
-                limits(app, ui, v);
-                activity(app, ui, v);
-                let wide = ui.available_width() >= 820.0;
-                grid(ui, 2, if wide { 2 } else { 1 }, |ui, i| {
-                    if i == 0 {
-                        models(ui, v);
-                    } else {
-                        recent(app, ui, v);
+            egui::ScrollArea::vertical()
+                .auto_shrink(false)
+                .show(ui, |ui| {
+                    ui.spacing_mut().item_spacing.y = GAP;
+                    kpis(app, ui, v);
+                    if app.filter.allows(Source::Claude) || app.filter.allows(Source::Codex) {
+                        limits(app, ui, v);
                     }
+                    comparison(app, ui, v);
+                    activity(app, ui, v);
+                    let wide = ui.available_width() >= 820.0;
+                    grid(ui, 2, if wide { 2 } else { 1 }, |ui, i| {
+                        if i == 0 {
+                            models(ui, v);
+                        } else {
+                            recent(app, ui, v);
+                        }
+                    });
+                    projects(ui, v);
+                    footer(app, ui, v);
                 });
-                footer(app, ui, v);
-            });
         });
     connect_modal(app, root.ctx());
     settings_modal(app, root.ctx(), v);
 }
 
 fn header(app: &mut App, ui: &mut Ui, v: &View) {
-    let last = v.events.iter().rev().find(|e| app.filter.allows(e.source)).map(|e| e.ts);
+    let last = v
+        .events
+        .iter()
+        .rev()
+        .find(|e| app.filter.allows(e.source))
+        .map(|e| e.ts);
     let live = last.is_some_and(|t| v.now - t < Duration::seconds(90));
     ui.horizontal(|ui| {
         logo(ui, 26.0);
@@ -430,36 +505,20 @@ fn header(app: &mut App, ui: &mut Ui, v: &View) {
                 app.copied_at = Some(ui.input(|i| i.time));
             }
             if copied {
-                ui.ctx().request_repaint_after(std::time::Duration::from_millis(300));
+                ui.ctx()
+                    .request_repaint_after(std::time::Duration::from_millis(300));
             }
-            let overlay_label = if app.prefs.overlay { "Overlay on" } else { "Overlay" };
+            let overlay_label = if app.prefs.overlay {
+                "Overlay on"
+            } else {
+                "Overlay"
+            };
             if toggle_button(ui, overlay_label, app.prefs.overlay)
                 .on_hover_text("Always-on-top usage pill at the top of your screen")
                 .clicked()
             {
                 app.set_overlay(!app.prefs.overlay);
             }
-            ui.add_space(6.0);
-            segmented(
-                ui,
-                &mut app.range,
-                &[
-                    (Range::All, "All"),
-                    (Range::Month, "30 days"),
-                    (Range::Week, "7 days"),
-                    (Range::Today, "Today"),
-                ],
-            );
-            ui.add_space(4.0);
-            segmented(
-                ui,
-                &mut app.filter,
-                &[
-                    (Filter::Only(Source::Codex), "Codex"),
-                    (Filter::Only(Source::Claude), "Claude Code"),
-                    (Filter::Both, "All tools"),
-                ],
-            );
         });
     });
 }
@@ -486,6 +545,10 @@ fn kpis(app: &App, ui: &mut Ui, v: &View) {
         .sum();
 
     let split = match app.filter {
+        Filter::Both if a.gemini.count + a.open.count > 0 => format!(
+            "{} active tools",
+            tools(a).iter().filter(|(_, t)| t.count > 0).count()
+        ),
         Filter::Both => format!(
             "Claude {}  ·  Codex {}",
             fmt_tokens(a.claude.total()),
@@ -497,15 +560,34 @@ fn kpis(app: &App, ui: &mut Ui, v: &View) {
             fmt_tokens(a.total.cache_read + a.total.cache_write)
         ),
     };
-    let avg = if a.total.count > 0 { a.total.total() / a.total.count as u64 } else { 0 };
+    let avg = if a.total.count > 0 {
+        a.total.total() / a.total.count as u64
+    } else {
+        0
+    };
     let tiles = [
         ("Tokens", fmt_tokens(a.total.total()), split),
         (
             "Estimated cost",
-            if loading { "…".into() } else { fmt_cost(&a.total) },
-            "at API list prices".into(),
+            if loading {
+                "…".into()
+            } else {
+                fmt_cost(&a.total)
+            },
+            if a.total.priced_count < a.total.count {
+                format!(
+                    "{} of {} requests priced",
+                    a.total.priced_count, a.total.count
+                )
+            } else {
+                "at API list prices".into()
+            },
         ),
-        ("Requests", group(a.total.count as u64), format!("{} tokens on average", fmt_tokens(avg))),
+        (
+            "Requests",
+            group(a.total.count as u64),
+            format!("{} tokens on average", fmt_tokens(avg)),
+        ),
         (
             "Burn rate",
             format!("{}/min", fmt_tokens(recent / 5)),
@@ -525,21 +607,28 @@ fn kpis(app: &App, ui: &mut Ui, v: &View) {
 }
 
 fn limits(app: &mut App, ui: &mut Ui, v: &View) {
-    use crate::claude_usage::Status;
     card(ui, 0.0, |ui| {
         let link = v.link.clone();
-        let api_on = app.prefs.claude_api;
-        let any_claude_source = api_on || link == Some(LinkState::Connected);
         card_title(ui, "Usage limits", |ui| {
-            if any_claude_source && app.filter.allows(Source::Claude) {
-                if link_button(ui, "Disconnect Claude").clicked() {
-                    app.disconnect_claude();
-                }
-                if api_on
-                    && let Some(f) = v.claude_api.filter(|f| !f.limits.is_empty()) {
-                        ui.label(muted(format!("Claude updated {}", ago(f.fetched_at, v.now)), 12.0));
-                        ui.add_space(10.0);
+            if app.filter.allows(Source::Claude) {
+                if link == Some(LinkState::Connected) {
+                    if link_button(ui, "Disconnect status line").clicked() {
+                        app.do_connect(false);
                     }
+                } else if app.prefs.claude_desktop
+                    && link_button(ui, "Connect status line").clicked()
+                {
+                    app.confirm_connect = true;
+                }
+                if let Some(at) = v.claude_limits.and_then(|c| c.updated_at) {
+                    let label = if v.claude_limits.is_some_and(|c| c.desktop) {
+                        "Claude Desktop snapshot"
+                    } else {
+                        "Claude Code updated"
+                    };
+                    ui.label(muted(format!("{label} {}", ago(at, v.now)), 12.0));
+                    ui.add_space(10.0);
+                }
             }
         });
         ui.spacing_mut().item_spacing.y = 10.0;
@@ -550,33 +639,17 @@ fn limits(app: &mut App, ui: &mut Ui, v: &View) {
                 for l in &c.limits {
                     limit_row(app, ui, l, v.now);
                 }
-            } else if api_on {
-                let msg = match v.claude_api.map(|f| &f.status) {
-                    None => "Loading…".to_string(),
-                    Some(Status::Ok) => "No limits reported for this account".into(),
-                    Some(Status::NotSignedIn) => {
-                        "Not signed in: run `claude` in a terminal and sign in".into()
+            } else if link == Some(LinkState::Connected) || app.prefs.claude_desktop {
+                let message = match (link == Some(LinkState::Connected), app.prefs.claude_desktop) {
+                    (true, true) => {
+                        "No recent limits. Check Usage in Claude Desktop or use Claude Code in a terminal."
                     }
-                    Some(Status::Expired) => {
-                        "Claude login expired: run `claude` in a terminal to renew it".into()
+                    (true, false) => {
+                        "No terminal limits yet. Use Claude Code in a terminal or enable Claude Desktop in Settings."
                     }
-                    Some(Status::RateLimited(_)) => format!(
-                        "Claude is rate-limiting usage checks, retrying {}",
-                        retry_text(v.claude_api.and_then(|f| f.next_at), v.now)
-                    ),
-                    Some(Status::Failed(e)) => format!(
-                        "Couldn't reach Claude ({e}), retrying {}",
-                        retry_text(v.claude_api.and_then(|f| f.next_at), v.now)
-                    ),
+                    _ => "No recent Desktop snapshot. Check Usage in Claude Desktop.",
                 };
-                placeholder_row(ui, Source::Claude, &msg, None);
-            } else if link == Some(LinkState::Connected) {
-                placeholder_row(
-                    ui,
-                    Source::Claude,
-                    "Waiting for a Claude Code CLI response…",
-                    None,
-                );
+                placeholder_row(ui, Source::Claude, message, None);
             } else {
                 let resp = placeholder_row(
                     ui,
@@ -588,25 +661,6 @@ fn limits(app: &mut App, ui: &mut Ui, v: &View) {
                     app.confirm_connect = true;
                 }
             }
-            // A transient failure while showing older numbers.
-            if claude.is_some() {
-                let retry = retry_text(v.claude_api.and_then(|f| f.next_at), v.now);
-                match v.claude_api.map(|f| &f.status) {
-                    Some(Status::RateLimited(_)) => {
-                        ui.label(muted(
-                            format!("Claude is rate-limiting usage checks. Showing the last values, retrying {retry}."),
-                            12.0,
-                        ));
-                    }
-                    Some(Status::Failed(e)) => {
-                        ui.label(muted(
-                            format!("Claude: couldn't refresh ({e}). Showing the last values, retrying {retry}."),
-                            12.0,
-                        ));
-                    }
-                    _ => {}
-                }
-            }
         }
         if app.filter.allows(Source::Codex) {
             if v.codex_limits.is_empty() {
@@ -616,11 +670,28 @@ fn limits(app: &mut App, ui: &mut Ui, v: &View) {
                 limit_row(app, ui, l, v.now);
             }
         }
+        for l in all_limits(v) {
+            if app.filter.allows(l.source)
+                && let Some(eta) = app.insights.forecasts.get(&l.key())
+            {
+                ui.label(muted(
+                    format!(
+                        "{} could reach 100% in {} at the recent pace",
+                        l.short_label(),
+                        countdown(*eta, v.now)
+                    ),
+                    12.,
+                ));
+            }
+        }
         if app.prefs.overlay && (!v.codex_limits.is_empty() || v.claude_limits.is_some()) {
             let all = all_limits(v);
             let shown = crate::usage::overlay_limit(&all, app.prefs.overlay_limit.as_deref());
             let text = match (shown, app.prefs.overlay_limit.is_some()) {
-                (Some(l), true) => format!("Overlay shows {}. Click a limit to change it.", l.short_label()),
+                (Some(l), true) => format!(
+                    "Overlay shows {}. Click a limit to change it.",
+                    l.short_label()
+                ),
                 (Some(l), false) => format!(
                     "Overlay shows the limit closest to running out ({}). Click a limit to pin it.",
                     l.short_label()
@@ -630,35 +701,37 @@ fn limits(app: &mut App, ui: &mut Ui, v: &View) {
             ui.label(muted(text, 12.0));
         }
         if let Some((msg, err)) = &app.notice {
-            ui.label(RichText::new(msg).font(regular(12.0)).color(if *err { RED } else { MUTED }));
+            ui.label(
+                RichText::new(msg)
+                    .font(regular(12.0))
+                    .color(if *err { RED } else { MUTED }),
+            );
         }
     });
 }
 
 /// Every current limit, Claude first.
 fn all_limits(v: &View) -> Vec<Limit> {
-    let mut all: Vec<Limit> = v.claude_limits.map(|c| c.limits.clone()).unwrap_or_default();
+    let mut all: Vec<Limit> = v
+        .claude_limits
+        .map(|c| c.limits.clone())
+        .unwrap_or_default();
     all.extend(v.codex_limits.iter().cloned());
     all
 }
 
 fn row_label(ui: &mut Ui, src: Source, name: &str) {
-    ui.allocate_ui_with_layout(Vec2::new(210.0, 20.0), Layout::left_to_right(Align::Center), |ui| {
-        ui.set_width(210.0);
-        ui.spacing_mut().item_spacing.x = 6.0;
-        dot(ui, source_color(src), 3.5);
-        ui.label(RichText::new(src.label()).font(semibold(13.0)));
-        ui.label(muted(name, 13.0));
-    });
-}
-
-/// "in 4m" / "shortly" for retry messages.
-fn retry_text(at: Option<DateTime<Local>>, now: DateTime<Local>) -> String {
-    match at.map(|t| (t - now).num_seconds()) {
-        Some(s) if s >= 90 => format!("in {}m", (s + 30) / 60),
-        Some(s) if s > 0 => format!("in {s}s"),
-        _ => "shortly".into(),
-    }
+    ui.allocate_ui_with_layout(
+        Vec2::new(210.0, 20.0),
+        Layout::left_to_right(Align::Center),
+        |ui| {
+            ui.set_width(210.0);
+            ui.spacing_mut().item_spacing.x = 6.0;
+            dot(ui, source_color(src), 3.5);
+            ui.label(RichText::new(src.label()).font(semibold(13.0)));
+            ui.label(muted(name, 13.0));
+        },
+    );
 }
 
 /// A limit row. Clicking it chooses it for the overlay gauge (again: auto).
@@ -677,12 +750,20 @@ fn limit_row(app: &mut App, ui: &mut Ui, l: &Limit, now: DateTime<Local>) {
             "Click to show this limit in the overlay"
         });
     if chosen || resp.hovered() {
-        let fill = if resp.hovered() { SURFACE_HI } else { SURFACE_HI.gamma_multiply(0.7) };
-        ui.painter().set(bg, egui::Shape::rect_filled(cell, 6, fill));
+        let fill = if resp.hovered() {
+            SURFACE_HI
+        } else {
+            SURFACE_HI.gamma_multiply(0.7)
+        };
+        ui.painter()
+            .set(bg, egui::Shape::rect_filled(cell, 6, fill));
     }
     if chosen {
         // Small marker on the left edge.
-        let m = Rect::from_min_size(cell.left_top() + Vec2::new(0.0, 5.0), Vec2::new(2.5, cell.height() - 10.0));
+        let m = Rect::from_min_size(
+            cell.left_top() + Vec2::new(0.0, 5.0),
+            Vec2::new(2.5, cell.height() - 10.0),
+        );
         ui.painter().rect_filled(m, 1, TEXT);
     }
     if resp.clicked() {
@@ -721,6 +802,7 @@ fn limit_row_inner(ui: &mut Ui, l: &Limit, now: DateTime<Local>) {
             |ui| {
                 let reset = match l.resets_at {
                     Some(r) if !expired => countdown(r, now),
+                    None if l.source == Source::Claude => "Reset unavailable".into(),
                     _ => String::new(),
                 };
                 ui.add_sized([140.0, 20.0], egui::Label::new(muted(reset, 12.5)));
@@ -730,18 +812,15 @@ fn limit_row_inner(ui: &mut Ui, l: &Limit, now: DateTime<Local>) {
     });
 }
 
-fn placeholder_row(
-    ui: &mut Ui,
-    src: Source,
-    text: &str,
-    action: Option<&str>,
-) -> Option<Response> {
+fn placeholder_row(ui: &mut Ui, src: Source, text: &str, action: Option<&str>) -> Option<Response> {
     ui.horizontal(|ui| {
         row_label(ui, src, "");
         ui.add(egui::Label::new(muted(text, 12.5)).truncate());
         action.map(|a| {
-            ui.with_layout(Layout::right_to_left(Align::Center), |ui| button(ui, a, true))
-                .inner
+            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                button(ui, a, true)
+            })
+            .inner
         })
     })
     .inner
@@ -751,7 +830,7 @@ fn activity(app: &App, ui: &mut Ui, v: &View) {
     let a = v.agg;
     card(ui, 0.0, |ui| {
         card_title(ui, "Activity", |ui| {
-            for (src, t) in [(Source::Codex, &a.codex), (Source::Claude, &a.claude)] {
+            for (src, t) in tools(a).into_iter().rev() {
                 if app.filter.allows(src) {
                     ui.label(muted(fmt_tokens(t.total()), 12.5));
                     ui.label(RichText::new(src.label()).font(regular(12.5)));
@@ -768,7 +847,12 @@ fn activity(app: &App, ui: &mut Ui, v: &View) {
 
 fn chart(ui: &mut Ui, a: &Agg) {
     let n = a.buckets.len().max(1);
-    let max = a.buckets.iter().map(|b| b.claude + b.codex).max().unwrap_or(0);
+    let max = a
+        .buckets
+        .iter()
+        .map(|b| b.claude + b.codex + b.gemini + b.open)
+        .max()
+        .unwrap_or(0);
     let nice = nice_ceiling(max.max(1));
 
     let axis_w = 44.0;
@@ -783,8 +867,15 @@ fn chart(ui: &mut Ui, a: &Agg) {
     for k in 0..=3 {
         let f = k as f32 / 3.0;
         let y = plot.bottom() - plot.height() * f;
-        let stroke = if k == 0 { Stroke::new(1.0, BORDER) } else { Stroke::new(1.0, TRACK.gamma_multiply(0.6)) };
-        p.line_segment([Pos2::new(plot.left(), y), Pos2::new(plot.right(), y)], stroke);
+        let stroke = if k == 0 {
+            Stroke::new(1.0, BORDER)
+        } else {
+            Stroke::new(1.0, TRACK.gamma_multiply(0.6))
+        };
+        p.line_segment(
+            [Pos2::new(plot.left(), y), Pos2::new(plot.right(), y)],
+            stroke,
+        );
         if k > 0 {
             p.text(
                 Pos2::new(rect.left(), y),
@@ -808,32 +899,31 @@ fn chart(ui: &mut Ui, a: &Agg) {
         );
         let hovered = hover.is_some_and(|h| col.contains(h));
         if hovered {
-            p.rect_filled(col.shrink2(Vec2::new(1.0, 0.0)), 4, Color32::from_white_alpha(5));
+            p.rect_filled(
+                col.shrink2(Vec2::new(1.0, 0.0)),
+                4,
+                Color32::from_white_alpha(5),
+            );
             tip = Some(i);
         }
         let x = col.center().x - bw / 2.0;
-        let hc = plot.height() * b.claude as f32 / nice as f32;
-        let hx = plot.height() * b.codex as f32 / nice as f32;
-        let total_h = hc + hx;
-        if total_h >= 0.5 {
-            let r = (bw * 0.25).min(4.0) as u8;
-            let top_rounded = CornerRadius { nw: r, ne: r, sw: 0, se: 0 };
-            let top_color = if hx > 0.0 { CODEX } else { CLAUDE };
-            p.rect_filled(
-                Rect::from_min_max(
-                    Pos2::new(x, plot.bottom() - total_h.max(2.0)),
-                    Pos2::new(x + bw, plot.bottom()),
-                ),
-                top_rounded,
-                top_color,
-            );
-            if hx > 0.0 && hc > 0.0 {
-                p.rect_filled(
-                    Rect::from_min_max(Pos2::new(x, plot.bottom() - hc), Pos2::new(x + bw, plot.bottom())),
-                    0,
-                    CLAUDE,
-                );
+        let mut bottom = plot.bottom();
+        for (src, n) in [
+            (Source::Claude, b.claude),
+            (Source::Codex, b.codex),
+            (Source::Gemini, b.gemini),
+            (Source::OpenCode, b.open),
+        ] {
+            if n == 0 {
+                continue;
             }
+            let top = bottom - plot.height() * n as f32 / nice as f32;
+            p.rect_filled(
+                Rect::from_min_max(Pos2::new(x, top), Pos2::new(x + bw, bottom)),
+                1,
+                source_color(src),
+            );
+            bottom = top;
         }
         if i % every == 0 {
             p.text(
@@ -849,7 +939,15 @@ fn chart(ui: &mut Ui, a: &Agg) {
         let b = &a.buckets[i];
         resp.on_hover_ui_at_pointer(|ui| {
             ui.label(RichText::new(&b.long_label).font(semibold(13.0)));
-            for (src, val) in [(Source::Claude, b.claude), (Source::Codex, b.codex)] {
+            for (src, val) in [
+                (Source::Claude, b.claude),
+                (Source::Codex, b.codex),
+                (Source::Gemini, b.gemini),
+                (Source::OpenCode, b.open),
+            ] {
+                if val == 0 {
+                    continue;
+                }
                 ui.horizontal(|ui| {
                     dot(ui, source_color(src), 3.5);
                     ui.label(muted(src.label(), 12.5));
@@ -875,7 +973,11 @@ fn token_mix(ui: &mut Ui, t: &Totals) {
     let parts = [
         ("Input", t.input, Color32::from_rgb(170, 175, 185)),
         ("Output", t.output, AMBER),
-        ("Cache write", t.cache_write, Color32::from_rgb(160, 130, 220)),
+        (
+            "Cache write",
+            t.cache_write,
+            Color32::from_rgb(160, 130, 220),
+        ),
         ("Cache read", t.cache_read, Color32::from_rgb(64, 70, 84)),
     ];
     let (rect, _) = ui.allocate_exact_size(Vec2::new(ui.available_width(), 6.0), Sense::hover());
@@ -888,7 +990,10 @@ fn token_mix(ui: &mut Ui, t: &Totals) {
             let w = rect.width() * val as f32 / total;
             if w > 0.0 {
                 p.rect_filled(
-                    Rect::from_min_size(Pos2::new(x, rect.top()), Vec2::new(w.max(2.0), rect.height())),
+                    Rect::from_min_size(
+                        Pos2::new(x, rect.top()),
+                        Vec2::new(w.max(2.0), rect.height()),
+                    ),
                     0,
                     c,
                 );
@@ -904,8 +1009,16 @@ fn token_mix(ui: &mut Ui, t: &Totals) {
             ui.painter().rect_filled(r.shrink(1.0), 2, c);
             ui.label(muted(name, 12.0));
             ui.label(RichText::new(fmt_tokens(val)).font(regular(12.0)));
-            let share = if total > 0.0 { val as f32 / total * 100.0 } else { 0.0 };
-            ui.label(RichText::new(format!("{share:.1}%")).font(regular(12.0)).color(SUBTLE));
+            let share = if total > 0.0 {
+                val as f32 / total * 100.0
+            } else {
+                0.0
+            };
+            ui.label(
+                RichText::new(format!("{share:.1}%"))
+                    .font(regular(12.0))
+                    .color(SUBTLE),
+            );
             ui.add_space(12.0);
         }
     });
@@ -944,30 +1057,53 @@ fn models(ui: &mut Ui, v: &View) {
             let mut bar = track;
             bar.set_width((track.width() * share).max(2.0));
             p.rect_filled(bar, 1, source_color(*src));
-            p.circle_filled(Pos2::new(rect.left() + 12.0, rect.center().y), 3.5, source_color(*src));
+            p.circle_filled(
+                Pos2::new(rect.left() + 12.0, rect.center().y),
+                3.5,
+                source_color(*src),
+            );
             let cost_x = rect.right() - 10.0;
             let tok_x = cost_x - 78.0;
             let pct_x = tok_x - 70.0;
             let name_max = (pct_x - 50.0 - (rect.left() + 24.0)).max(40.0);
-            let galley = ui.painter().layout(
-                model.clone(),
-                regular(13.0),
-                TEXT,
-                name_max,
-            );
+            let galley = ui
+                .painter()
+                .layout(model.clone(), regular(13.0), TEXT, name_max);
             let name_galley = if galley.rows.len() > 1 {
-                ui.painter().layout_no_wrap(truncate(model, 28), regular(13.0), TEXT)
+                ui.painter()
+                    .layout_no_wrap(truncate(model, 28), regular(13.0), TEXT)
             } else {
                 galley
             };
             p.galley(
-                Pos2::new(rect.left() + 24.0, rect.center().y - name_galley.size().y / 2.0),
+                Pos2::new(
+                    rect.left() + 24.0,
+                    rect.center().y - name_galley.size().y / 2.0,
+                ),
                 name_galley,
                 TEXT,
             );
-            p.text(Pos2::new(pct_x, rect.center().y), Align2::RIGHT_CENTER, format!("{:.1}%", share * 100.0), regular(12.0), SUBTLE);
-            p.text(Pos2::new(tok_x, rect.center().y), Align2::RIGHT_CENTER, fmt_tokens(t.total()), semibold(13.0), TEXT);
-            p.text(Pos2::new(cost_x, rect.center().y), Align2::RIGHT_CENTER, fmt_cost(t), regular(12.5), MUTED);
+            p.text(
+                Pos2::new(pct_x, rect.center().y),
+                Align2::RIGHT_CENTER,
+                format!("{:.1}%", share * 100.0),
+                regular(12.0),
+                SUBTLE,
+            );
+            p.text(
+                Pos2::new(tok_x, rect.center().y),
+                Align2::RIGHT_CENTER,
+                fmt_tokens(t.total()),
+                semibold(13.0),
+                TEXT,
+            );
+            p.text(
+                Pos2::new(cost_x, rect.center().y),
+                Align2::RIGHT_CENTER,
+                fmt_cost(t),
+                regular(12.5),
+                MUTED,
+            );
         }
     });
 }
@@ -984,11 +1120,16 @@ fn recent(app: &App, ui: &mut Ui, v: &View) {
     card(ui, list_height(), |ui| {
         card_title(ui, "Recent requests", |_| {});
         ui.spacing_mut().item_spacing.y = 2.0;
+        let start = crate::range_start(app.range, v.now, v.events);
         let rows: Vec<&Event> = v
             .events
             .iter()
             .rev()
-            .filter(|e| app.filter.allows(e.source))
+            .filter(|e| {
+                app.filter.allows(e.source)
+                    && e.ts >= start
+                    && e.ts.date_naive() <= app.range.end(v.now)
+            })
             .take(LIST_ROWS)
             .collect();
         if rows.is_empty() {
@@ -1002,7 +1143,11 @@ fn recent(app: &App, ui: &mut Ui, v: &View) {
                 p.rect_filled(rect, 6, Color32::from_white_alpha(4));
             }
             let cy = rect.center().y;
-            p.circle_filled(Pos2::new(rect.left() + 12.0, cy), 3.5, source_color(e.source));
+            p.circle_filled(
+                Pos2::new(rect.left() + 12.0, cy),
+                3.5,
+                source_color(e.source),
+            );
             p.text(
                 Pos2::new(rect.left() + 24.0, cy),
                 Align2::LEFT_CENTER,
@@ -1010,9 +1155,27 @@ fn recent(app: &App, ui: &mut Ui, v: &View) {
                 mono(12.0),
                 SUBTLE,
             );
-            p.text(Pos2::new(rect.left() + 96.0, cy), Align2::LEFT_CENTER, truncate(&e.model, 24), regular(13.0), TEXT);
-            p.text(Pos2::new(rect.right() - 10.0, cy), Align2::RIGHT_CENTER, ago(e.ts, v.now), regular(12.0), SUBTLE);
-            p.text(Pos2::new(rect.right() - 84.0, cy), Align2::RIGHT_CENTER, fmt_tokens(e.total()), semibold(13.0), TEXT);
+            p.text(
+                Pos2::new(rect.left() + 96.0, cy),
+                Align2::LEFT_CENTER,
+                truncate(&e.model, 24),
+                regular(13.0),
+                TEXT,
+            );
+            p.text(
+                Pos2::new(rect.right() - 10.0, cy),
+                Align2::RIGHT_CENTER,
+                ago(e.ts, v.now),
+                regular(12.0),
+                SUBTLE,
+            );
+            p.text(
+                Pos2::new(rect.right() - 84.0, cy),
+                Align2::RIGHT_CENTER,
+                fmt_tokens(e.total()),
+                semibold(13.0),
+                TEXT,
+            );
             resp.on_hover_ui(|ui| {
                 ui.label(RichText::new(&e.model).font(semibold(13.0)));
                 for (k, val) in [
@@ -1033,29 +1196,27 @@ fn recent(app: &App, ui: &mut Ui, v: &View) {
 
 fn footer(app: &App, ui: &mut Ui, v: &View) {
     let (loading, ready) = app.pricing_state();
-    let prices = if loading {
+    let prices = if crate::demo::on() {
+        "sample prices"
+    } else if loading {
         "loading prices…"
     } else if ready {
         "prices from LiteLLM"
     } else {
         "prices unavailable offline"
     };
-    let scanned = v.last_scan.map(|t| format!("updated {}", ago(t, v.now))).unwrap_or_default();
+    let scanned = v
+        .last_scan
+        .map(|t| format!("updated {}", ago(t, v.now)))
+        .unwrap_or_default();
     ui.horizontal(|ui| {
         ui.label(
-            RichText::new(format!("Reads local Claude Code and Codex logs  ·  {prices}  ·  {scanned}"))
+            RichText::new(format!("Local usage history  ·  {prices}  ·  {scanned}"))
                 .font(regular(11.5))
                 .color(SUBTLE),
         );
     });
     ui.add_space(4.0);
-}
-
-#[derive(Clone, Copy)]
-enum Choice {
-    Login,
-    StatusLine,
-    Cancel,
 }
 
 fn connect_modal(app: &mut App, ctx: &egui::Context) {
@@ -1076,73 +1237,29 @@ fn connect_modal(app: &mut App, ctx: &egui::Context) {
             ui.set_width(460.0);
             ui.spacing_mut().item_spacing.y = 8.0;
             ui.label(RichText::new("Show Claude plan limits").font(semibold(17.0)));
-            ui.label(muted("Available on Pro and Max plans. Choose how tokenwatch gets them:", 13.0));
-            ui.add_space(4.0);
-            let mut choice = None;
-
-            let option = |ui: &mut Ui, title: &str, body: &str, cta: &str, primary: bool| -> bool {
-                let mut clicked = false;
-                egui::Frame::new()
-                    .fill(SURFACE_HI)
-                    .stroke(Stroke::new(1.0, BORDER))
-                    .corner_radius(CornerRadius::same(10))
-                    .inner_margin(Margin::same(14))
-                    .show(ui, |ui| {
-                        ui.set_width(ui.available_width());
-                        ui.spacing_mut().item_spacing.y = 6.0;
-                        ui.horizontal(|ui| {
-                            ui.label(RichText::new(title).font(semibold(14.0)));
-                            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                                clicked = button(ui, cta, primary).clicked();
-                            });
-                        });
-                        ui.label(muted(body, 12.5));
-                    });
-                clicked
-            };
-
-            if option(
-                ui,
-                "Use my Claude Code login",
-                "Uses the login the Claude Code CLI saved on this computer to ask Anthropic \
-                 for your limits every 3 minutes (the same request /usage makes). Works in \
-                 any app. Your login is sent only to api.anthropic.com and never stored or \
-                 renewed by tokenwatch. This endpoint isn't officially documented, so it \
-                 could change.",
-                "Use login",
-                true,
-            ) {
-                choice = Some(Choice::Login);
+            ui.label(RichText::new("Claude Code status line").font(semibold(14.)));
+            ui.label(muted("Receive limits and reset times when using Claude Code in a terminal. This backs up settings.json and registers tokenwatch as the status line command.",13.));
+            if has_other {ui.label(muted("Your current status line will still run and display its output.",13.));}
+            if !app.prefs.claude_desktop {
+                ui.separator();
+                ui.label(RichText::new("Claude Desktop · Experimental").font(semibold(14.)));
+                ui.label(muted("Read local percentages from plan-usage-history.json without changing Claude Code settings. Reset times are unavailable. Turn this off in Settings.",13.));
             }
-            let sl_body = format!(
-                "Registers tokenwatch as Claude Code's status line, the documented way to \
-                 receive limits. No network requests, but it only updates while you use the \
-                 terminal CLI. Edits ~/.claude/settings.json (backed up first).{}",
-                if has_other { " Your current status line keeps working." } else { "" }
-            );
-            if option(ui, "Use the status line", &sl_body, "Use status line", false) {
-                choice = Some(Choice::StatusLine);
-            }
-            ui.add_space(4.0);
-            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                if link_button(ui, "Cancel").clicked() {
-                    choice = Some(Choice::Cancel);
+            ui.add_space(8.);
+            ui.with_layout(Layout::right_to_left(Align::Center),|ui|{
+                if button(ui,"Use status line",true).clicked(){
+                    app.confirm_connect=false;
+                    app.do_connect(true);
                 }
+                if !app.prefs.claude_desktop && button(ui,"Enable Desktop",false).clicked(){
+                    app.set_claude_desktop(true);
+                    app.confirm_connect=false;
+                }
+                if link_button(ui,"Cancel").clicked(){app.confirm_connect=false;}
             });
-            choice
         });
-    match resp.inner {
-        Some(Choice::Login) => {
-            app.confirm_connect = false;
-            app.set_claude_api(true);
-        }
-        Some(Choice::StatusLine) => {
-            app.confirm_connect = false;
-            app.do_connect(true);
-        }
-        Some(Choice::Cancel) => app.confirm_connect = false,
-        None if resp.should_close() => app.confirm_connect = false,
-        None => {}
+    if resp.should_close() {
+        app.confirm_connect = false;
     }
 }
 
@@ -1171,7 +1288,11 @@ fn switch(ui: &mut Ui, on: bool) -> bool {
     let t = ui.ctx().animate_bool_with_time(resp.id, on, 0.12);
     let track = if on { GREEN } else { TRACK };
     let p = ui.painter();
-    p.rect_filled(rect, 10, track.gamma_multiply(if resp.hovered() { 1.0 } else { 0.9 }));
+    p.rect_filled(
+        rect,
+        10,
+        track.gamma_multiply(if resp.hovered() { 1.0 } else { 0.9 }),
+    );
     let x = egui::lerp(rect.left() + 10.0..=rect.right() - 10.0, t);
     p.circle_filled(Pos2::new(x, rect.center().y), 7.5, TEXT);
     resp.clicked()
@@ -1212,83 +1333,102 @@ fn settings_modal(app: &mut App, ctx: &egui::Context, v: &View) {
             ui.spacing_mut().item_spacing.y = 14.0;
             ui.label(RichText::new("Settings").font(semibold(17.0)));
 
-            let tray_ok = crate::tray::supported();
-            if setting_row(
-                ui,
-                crate::autostart::label(),
-                if app.prefs.tray && tray_ok {
-                    "Opens quietly in the tray when you sign in."
-                } else {
-                    "Opens minimized when you sign in."
-                },
-                app.autostart,
-                true,
-            ) {
-                app.set_autostart(!app.autostart);
-            }
-            if setting_row(
-                ui,
-                "Keep running in the tray",
-                if tray_ok {
-                    "Closing or minimizing hides the window to the system tray. \
+            egui::ScrollArea::vertical()
+                .max_height((ctx.content_rect().height() - 175.).max(170.))
+                .show(ui, |ui| {
+                    ui.set_width(420.);
+                    if setting_row(ui,"Claude Desktop · Experimental",
+                        "Read plan-usage-history.json for local limit snapshots. No reset times. Independent of the terminal status line.",
+                        app.prefs.claude_desktop,true){
+                        app.set_claude_desktop(!app.prefs.claude_desktop);
+                    }
+                    ui.separator();
+                    let tray_ok = crate::tray::supported();
+                    if setting_row(
+                        ui,
+                        crate::autostart::label(),
+                        if app.prefs.tray && tray_ok {
+                            "Opens quietly in the tray when you sign in."
+                        } else {
+                            "Opens minimized when you sign in."
+                        },
+                        app.autostart,
+                        true,
+                    ) {
+                        app.set_autostart(!app.autostart);
+                    }
+                    if setting_row(
+                        ui,
+                        "Keep running in the tray",
+                        if tray_ok {
+                            "Closing or minimizing hides the window to the system tray. \
                      Quit from the tray icon's menu."
-                } else {
-                    "The tray isn't supported on this platform yet."
-                },
-                app.prefs.tray && tray_ok,
-                tray_ok,
-            ) {
-                let on = !app.prefs.tray;
-                app.set_tray(ctx, on);
-                app.prefs.save();
-            }
-            if setting_row(
-                ui,
-                "Overlay",
-                "Always-on-top usage pill at the top of your screen.",
-                app.prefs.overlay,
-                true,
-            ) {
-                app.set_overlay(!app.prefs.overlay);
-            }
-            ui.horizontal(|ui| {
-                ui.vertical(|ui| {
-                    ui.set_width(ui.available_width() - 190.0);
-                    ui.spacing_mut().item_spacing.y = 2.0;
-                    ui.label(RichText::new("Overlay gauge").font(semibold(13.5)));
-                    ui.label(muted("Which limit the collapsed overlay shows.", 12.0));
-                });
-                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                    let all = all_limits(v);
-                    let mut pick = app.prefs.overlay_limit.clone();
-                    let current = match &pick {
-                        None => "Closest to running out".to_string(),
-                        Some(k) => all
-                            .iter()
-                            .find(|l| &l.key() == k)
-                            .map(|l| l.short_label())
-                            .unwrap_or_else(|| "Not available now".into()),
-                    };
-                    egui::ComboBox::from_id_salt("overlay-gauge")
-                        .width(180.0)
-                        .selected_text(current)
-                        .show_ui(ui, |ui| {
-                            ui.selectable_value(&mut pick, None, "Closest to running out");
-                            for l in &all {
-                                let label = format!("{}  ({:.0}%)", l.short_label(), l.used_percent);
-                                ui.selectable_value(&mut pick, Some(l.key()), label);
+                        } else {
+                            "The tray isn't supported on this platform yet."
+                        },
+                        app.prefs.tray && tray_ok,
+                        tray_ok,
+                    ) {
+                        let on = !app.prefs.tray;
+                        app.set_tray(ctx, on);
+                        app.save_preferences();
+                    }
+                    if setting_row(
+                        ui,
+                        "Overlay",
+                        "Always-on-top usage pill at the top of your screen.",
+                        app.prefs.overlay,
+                        true,
+                    ) {
+                        app.set_overlay(!app.prefs.overlay);
+                    }
+                    ui.horizontal(|ui| {
+                        ui.vertical(|ui| {
+                            ui.set_width(ui.available_width() - 190.0);
+                            ui.spacing_mut().item_spacing.y = 2.0;
+                            ui.label(RichText::new("Overlay gauge").font(semibold(13.5)));
+                            ui.label(muted("Which limit the collapsed overlay shows.", 12.0));
+                        });
+                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                            let all = all_limits(v);
+                            let mut pick = app.prefs.overlay_limit.clone();
+                            let current = match &pick {
+                                None => "Closest to running out".to_string(),
+                                Some(k) => all
+                                    .iter()
+                                    .find(|l| &l.key() == k)
+                                    .map(|l| l.short_label())
+                                    .unwrap_or_else(|| "Not available now".into()),
+                            };
+                            egui::ComboBox::from_id_salt("overlay-gauge")
+                                .width(180.0)
+                                .selected_text(current)
+                                .show_ui(ui, |ui| {
+                                    ui.selectable_value(&mut pick, None, "Closest to running out");
+                                    for l in &all {
+                                        let label = format!(
+                                            "{}  ({:.0}%)",
+                                            l.short_label(),
+                                            l.used_percent
+                                        );
+                                        ui.selectable_value(&mut pick, Some(l.key()), label);
+                                    }
+                                });
+                            if pick != app.prefs.overlay_limit {
+                                app.set_overlay_limit(pick);
                             }
                         });
-                    if pick != app.prefs.overlay_limit {
-                        app.set_overlay_limit(pick);
-                    }
-                });
-            });
+                    });
 
+                    preferences(app, ui);
+                });
             ui.separator();
             let mut close = false;
             ui.horizontal(|ui| {
-                ui.label(muted(format!("tokenwatch {}", env!("CARGO_PKG_VERSION")), 12.0));
+                ui.label(muted(
+                    format!("tokenwatch {}", env!("CARGO_PKG_VERSION")),
+                    12.0,
+                ));
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                     if button(ui, "Done", true).clicked() {
                         close = true;
@@ -1302,5 +1442,284 @@ fn settings_modal(app: &mut App, ctx: &egui::Context, v: &View) {
         });
     if resp.inner || resp.should_close() {
         app.settings_open = false;
+    }
+}
+
+fn report_controls(app: &mut App, ui: &mut Ui, v: &View) {
+    ui.horizontal_wrapped(|ui| {
+        let mut options = vec![
+            (Filter::Both, "All tools"),
+            (Filter::Only(Source::Claude), "Claude"),
+            (Filter::Only(Source::Codex), "Codex"),
+        ];
+        for (src, label) in [(Source::Gemini, "Gemini"), (Source::OpenCode, "OpenCode")] {
+            if app.filter == Filter::Only(src) || v.events.iter().any(|e| e.source == src) {
+                options.push((Filter::Only(src), label));
+            }
+        }
+        segmented(ui, &mut app.filter, &options);
+        segmented(
+            ui,
+            &mut app.range,
+            &[
+                (Range::Today, "Today"),
+                (Range::Week, "7 days"),
+                (Range::Month, "30 days"),
+                (Range::All, "All"),
+            ],
+        );
+        if toggle_button(
+            ui,
+            "Custom",
+            matches!(app.range, Range::Custom(..)) || app.insights.dates_open,
+        )
+        .clicked()
+        {
+            app.insights.dates_open = !app.insights.dates_open;
+        }
+        ui.label(muted("Export", 12.));
+        for (label, json) in [("CSV", false), ("JSON", true)] {
+            if link_button(ui, label)
+                .on_hover_text("Save filtered requests including project names to Downloads")
+                .clicked()
+            {
+                app.insights.feedback = match app.export(v.events, v.now, json) {
+                    Ok(p) => format!("Saved {}", p.display()),
+                    Err(e) => format!("Export failed · {e}"),
+                };
+            }
+        }
+    });
+    if app.insights.dates_open {
+        ui.horizontal(|ui| {
+            for (label, value) in ["From", "Through"].into_iter().zip(&mut app.insights.dates) {
+                ui.label(muted(label, 12.));
+                ui.add(egui::TextEdit::singleline(value).desired_width(95.));
+            }
+            let dates = app
+                .insights
+                .dates
+                .each_ref()
+                .map(|s| s.parse::<chrono::NaiveDate>());
+            if let [Ok(a), Ok(b)] = dates
+                && a <= b
+                && b <= v.now.date_naive()
+                && (b - a).num_days() <= 36525
+            {
+                if button(ui, "Apply", true).clicked() {
+                    app.range = Range::Custom(a, b);
+                    app.insights.dates_open = false;
+                }
+            } else {
+                ui.label(muted("Use YYYY-MM-DD, up to today, within 100 years.", 12.));
+            }
+        });
+    }
+    if !app.insights.feedback.is_empty() {
+        ui.horizontal(|ui| {
+            ui.label(muted(&app.insights.feedback, 12.));
+            if link_button(ui, "Dismiss").clicked() {
+                app.insights.feedback.clear();
+            }
+        });
+    }
+    let status = app.insights.update.lock().unwrap().clone();
+    if status.starts_with("Version ") && !app.prefs.options.offline {
+        ui.hyperlink_to(
+            status,
+            "https://github.com/B055-dev/tokenwatch/releases/latest",
+        );
+    }
+    if app.prefs.options.offline {
+        ui.label(muted("Offline · using cached prices and local logs", 12.));
+    }
+}
+
+fn comparison(app: &App, ui: &mut Ui, v: &View) {
+    if app.range == Range::All && app.prefs.options.budget == 0. {
+        return;
+    }
+    card(ui, 0., |ui| {
+        if app.range != Range::All {
+            let start = crate::range_start(app.range, v.now, v.events).date_naive();
+            let end = app.range.end(v.now);
+            let prev = &v.agg.previous;
+            let delta = if prev.priced
+                && v.agg.total.priced
+                && prev.priced_count == prev.count
+                && v.agg.total.priced_count == v.agg.total.count
+            {
+                format!("   ·   {:+.2} USD", v.agg.total.cost - prev.cost)
+            } else {
+                String::new()
+            };
+            ui.horizontal_wrapped(|ui| {
+                ui.label(
+                    RichText::new(format!(
+                        "{} – {}",
+                        start.format("%b %-d, %Y"),
+                        end.format("%b %-d, %Y")
+                    ))
+                    .font(semibold(13.)),
+                );
+                let label = if start == end {
+                    "Previous day".into()
+                } else {
+                    format!("Previous {} days", (end - start).num_days() + 1)
+                };
+                ui.label(muted(
+                    format!(
+                        "{label}   ·   {} tokens   ·   {}{}",
+                        fmt_tokens(prev.total()),
+                        fmt_cost(prev),
+                        delta
+                    ),
+                    12.5,
+                ));
+            });
+        }
+        let budget = app.prefs.options.budget;
+        if budget > 0. {
+            let month = &app.insights.month;
+            ui.label(muted(
+                format!(
+                    "{} budget · all tools     {} of {budget:.2} USD",
+                    v.now.format("%B"),
+                    fmt_cost(month)
+                ),
+                13.,
+            ));
+            ui.add(
+                egui::ProgressBar::new((month.cost / budget).min(1.) as f32)
+                    .fill(if month.cost >= budget { AMBER } else { CODEX })
+                    .desired_height(5.),
+            );
+        }
+    });
+}
+
+fn projects(ui: &mut Ui, v: &View) {
+    card(ui, 0., |ui| {
+        card_title(ui, "Projects", |ui| {
+            ui.label(muted("Grouped by directory name", 12.));
+        });
+        egui::ScrollArea::vertical()
+            .id_salt("project-list")
+            .max_height(220.)
+            .show(ui, |ui| {
+                ui.spacing_mut().item_spacing.y = 5.;
+                for (name, t) in &v.agg.projects {
+                    ui.horizontal(|ui| {
+                        ui.add_sized(
+                            [230., 21.],
+                            egui::Label::new(RichText::new(truncate(name, 28)).font(regular(13.)))
+                                .truncate(),
+                        )
+                        .on_hover_text(name);
+                        ui.add(
+                            egui::ProgressBar::new(
+                                t.total() as f32 / v.agg.total.total().max(1) as f32,
+                            )
+                            .desired_width((ui.available_width() - 315.).max(50.))
+                            .desired_height(5.)
+                            .fill(CODEX),
+                        );
+                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                            ui.add_sized([95., 20.], egui::Label::new(fmt_cost(t)));
+                            ui.add_sized([90., 20.], egui::Label::new(fmt_tokens(t.total())));
+                            ui.label(muted(format!("{} requests", group(t.count as u64)), 12.));
+                        });
+                    });
+                }
+                if v.agg.projects.is_empty() {
+                    ui.label(muted("No requests in this period", 12.));
+                }
+            });
+    });
+}
+
+fn preferences(app: &mut App, ui: &mut Ui) {
+    let old = app.prefs.options.clone();
+    let opts = &mut app.prefs.options;
+    ui.separator();
+    ui.label(RichText::new("Budgets and alerts").font(semibold(14.)));
+    ui.horizontal(|ui| {
+        ui.label("Monthly budget");
+        ui.add(
+            egui::DragValue::new(&mut opts.budget)
+                .range(0.0..=1e9)
+                .prefix("$")
+                .fixed_decimals(2),
+        );
+        ui.label(muted("API estimates · 0 disables", 12.));
+    });
+    if setting_row(
+        ui,
+        "Desktop notifications",
+        "Alert on limits, budget and high burn.",
+        opts.alerts,
+        true,
+    ) {
+        opts.alerts = !opts.alerts;
+    }
+    if opts.alerts {
+        if !crate::demo::on() {
+            if link_button(ui, "Send test notification").clicked() {
+                app.insights
+                    .notify(crate::notifications::TEST_BODY.into(), true);
+            }
+            let status = app.insights.notification_status.lock().unwrap().clone();
+            if !status.is_empty() {
+                ui.label(muted(status, 12.));
+            }
+        }
+        ui.horizontal(|ui| {
+            ui.label("Usage thresholds");
+            for pct in &mut opts.thresholds {
+                ui.add(egui::DragValue::new(pct).range(1..=100).suffix("%"));
+            }
+        });
+        ui.checkbox(&mut opts.resets, "Notify when a plan window resets");
+        ui.horizontal(|ui| {
+            ui.label("High burn");
+            ui.add(
+                egui::DragValue::new(&mut opts.burn)
+                    .range(0..=1_000_000_000)
+                    .speed(1000)
+                    .suffix(" tokens/min"),
+            );
+            ui.label(muted("0 disables", 12.));
+        });
+    }
+    ui.separator();
+    ui.label(RichText::new("Network").font(semibold(14.)));
+    if setting_row(
+        ui,
+        "Offline mode",
+        "Pauses price downloads and release checks. Existing requests may finish.",
+        opts.offline,
+        true,
+    ) {
+        opts.offline = !opts.offline;
+    }
+    ui.add_enabled_ui(!opts.offline && !crate::demo::on(), |ui| {
+        if setting_row(
+            ui,
+            "Check GitHub on startup",
+            "Notify me of new releases.",
+            opts.updates,
+            true,
+        ) {
+            opts.updates = !opts.updates;
+        }
+        ui.horizontal(|ui| {
+            if link_button(ui, "Check now").clicked() {
+                app.insights.check_update();
+            }
+            ui.label(muted(app.insights.update.lock().unwrap().clone(), 12.));
+        });
+    });
+    if old != *opts {
+        app.save_preferences();
     }
 }

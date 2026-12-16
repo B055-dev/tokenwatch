@@ -27,11 +27,46 @@ fn cache_path() -> Option<PathBuf> {
 }
 
 impl Pricing {
-    pub fn load() -> Self {
-        let fresh = ureq::get(URL)
-            .call()
-            .ok()
-            .and_then(|mut r| r.body_mut().read_to_string().ok());
+    pub fn sample() -> Self {
+        let mut p = Self::default();
+        for (model, price) in [
+            ("claude-sonnet-4-5", 3.),
+            ("claude-opus-4-5", 5.),
+            ("claude-haiku-4-5", 1.),
+            ("gpt-5-codex", 1.25),
+        ] {
+            let input = price / 1e6;
+            p.table.insert(
+                model.into(),
+                Price {
+                    input,
+                    output: input * 5.,
+                    cache_write: input * 1.25,
+                    cache_read: input * 0.1,
+                },
+            );
+        }
+        p
+    }
+
+    pub fn load(offline: bool) -> Self {
+        let fresh = (!offline)
+            .then(|| {
+                ureq::get(URL)
+                    .config()
+                    .timeout_global(Some(std::time::Duration::from_secs(15)))
+                    .build()
+                    .call()
+                    .ok()
+                    .and_then(|mut r| r.body_mut().read_to_string().ok())
+            })
+            .flatten()
+            .filter(|s| {
+                serde_json::from_str::<Value>(s).ok().is_some_and(|v| {
+                    v.as_object()
+                        .is_some_and(|o| o.values().any(|p| p["input_cost_per_token"].is_number()))
+                })
+            });
         let text = match (&fresh, cache_path()) {
             (Some(t), Some(p)) => {
                 if let Some(dir) = p.parent() {
@@ -63,7 +98,10 @@ impl Pricing {
                 );
             }
         }
-        Pricing { table, memo: HashMap::new() }
+        Pricing {
+            table,
+            memo: HashMap::new(),
+        }
     }
 
     pub fn available(&self) -> bool {
@@ -85,23 +123,41 @@ impl Pricing {
             return *p;
         }
         let m = model.to_lowercase();
-        let found = [
-            m.clone(),
-            format!("anthropic/{m}"),
-            format!("openai/{m}"),
-        ]
-        .iter()
-        .find_map(|k| self.table.get(k).copied())
-        .or_else(|| {
-            // Fall back to the longest table key that is a prefix of the model
-            // name (handles dated suffixes like -20250514).
-            self.table
-                .iter()
-                .filter(|(k, _)| !k.contains('/') && m.starts_with(k.as_str()))
-                .max_by_key(|(k, _)| k.len())
-                .map(|(_, p)| *p)
-        });
+        let found = [m.clone(), format!("anthropic/{m}"), format!("openai/{m}")]
+            .iter()
+            .find_map(|k| self.table.get(k).copied())
+            .or_else(|| {
+                let (base, date) = m.rsplit_once('-')?;
+                let base = if date.len() == 8
+                    && date.bytes().all(|b| b.is_ascii_digit())
+                    && chrono::NaiveDate::parse_from_str(date, "%Y%m%d").is_ok()
+                {
+                    base
+                } else {
+                    let n = m.len().checked_sub(10)?;
+                    let date = m.get(n..)?;
+                    if chrono::NaiveDate::parse_from_str(date, "%Y-%m-%d").is_err() {
+                        return None;
+                    }
+                    m.get(..n)?.strip_suffix('-')?
+                };
+                self.table
+                    .get(base)
+                    .or_else(|| self.table.get(&format!("anthropic/{base}")))
+                    .or_else(|| self.table.get(&format!("openai/{base}")))
+                    .copied()
+            });
         self.memo.insert(model.to_string(), found);
         found
     }
+}
+
+#[test]
+fn prices_only_match_real_dates() {
+    let mut pricing = Pricing::default();
+    pricing.table.insert("model".into(), Price::default());
+    assert!(pricing.get("model-20260101").is_some());
+    assert!(pricing.get("model-2026-12-01").is_some());
+    assert!(pricing.get("model-something-new").is_none());
+    assert!(pricing.get("model-20261440").is_none());
 }

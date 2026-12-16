@@ -30,8 +30,7 @@ fn exe() -> Result<String, String> {
 mod imp {
     use windows_sys::Win32::Foundation::ERROR_SUCCESS;
     use windows_sys::Win32::System::Registry::{
-        HKEY_CURRENT_USER, REG_SZ, RRF_RT_REG_SZ, RegDeleteKeyValueW, RegGetValueW,
-        RegSetKeyValueW,
+        HKEY_CURRENT_USER, REG_SZ, RRF_RT_REG_SZ, RegDeleteKeyValueW, RegGetValueW, RegSetKeyValueW,
     };
 
     const KEY: &str = r"Software\Microsoft\Windows\CurrentVersion\Run";
@@ -87,9 +86,17 @@ mod imp {
         } else {
             let rc = unsafe { RegDeleteKeyValueW(HKEY_CURRENT_USER, key.as_ptr(), name.as_ptr()) };
             // Already absent is fine.
-            if rc == windows_sys::Win32::Foundation::ERROR_FILE_NOT_FOUND { ERROR_SUCCESS } else { rc }
+            if rc == windows_sys::Win32::Foundation::ERROR_FILE_NOT_FOUND {
+                ERROR_SUCCESS
+            } else {
+                rc
+            }
         };
-        if rc == ERROR_SUCCESS { Ok(()) } else { Err(format!("registry error {rc}")) }
+        if rc == ERROR_SUCCESS {
+            Ok(())
+        } else {
+            Err(format!("registry error {rc}"))
+        }
     }
 }
 
@@ -100,15 +107,23 @@ mod imp {
     const LABEL: &str = "io.github.tokenwatch";
 
     fn path() -> Option<PathBuf> {
-        dirs::home_dir().map(|h| h.join("Library/LaunchAgents").join(format!("{LABEL}.plist")))
+        dirs::home_dir().map(|h| {
+            h.join("Library/LaunchAgents")
+                .join(format!("{LABEL}.plist"))
+        })
     }
 
     fn xml_escape(s: &str) -> String {
-        s.replace('&', "&amp;").replace('<', "&lt;").replace('>', "&gt;")
+        s.replace('&', "&amp;")
+            .replace('<', "&lt;")
+            .replace('>', "&gt;")
     }
 
     pub fn is_enabled() -> bool {
-        match (path().and_then(|p| std::fs::read_to_string(p).ok()), super::exe()) {
+        match (
+            path().and_then(|p| std::fs::read_to_string(p).ok()),
+            super::exe(),
+        ) {
             (Some(text), Ok(exe)) => text.contains(&xml_escape(&exe)),
             _ => false,
         }
@@ -153,7 +168,10 @@ mod imp {
     }
 
     pub fn is_enabled() -> bool {
-        match (path().and_then(|p| std::fs::read_to_string(p).ok()), super::exe()) {
+        match (
+            path().and_then(|p| std::fs::read_to_string(p).ok()),
+            super::exe(),
+        ) {
             (Some(text), Ok(exe)) => text.contains(&exe),
             _ => false,
         }

@@ -12,8 +12,8 @@ use crate::usage::{Limit, Source};
 use crate::{AggCache, Filter, Range, Snapshot};
 use chrono::{Duration, Local};
 use eframe::egui::{
-    self, emath::easing, Align2, Color32, CornerRadius, Pos2, Rect, Sense, Shape, Stroke,
-    Ui, Vec2, ViewportBuilder, ViewportCommand, ViewportId,
+    self, Align2, Color32, CornerRadius, Pos2, Rect, Sense, Shape, Stroke, Ui, Vec2,
+    ViewportBuilder, ViewportCommand, ViewportId, emath::easing,
 };
 use std::sync::atomic::{AtomicBool, AtomicIsize, AtomicU32, Ordering};
 use std::sync::{Arc, Mutex};
@@ -42,7 +42,11 @@ pub struct Island {
 
 /// The native window is looked up by title, so a demo copy needs its own.
 fn title() -> &'static str {
-    if crate::demo::on() { "tokenwatch overlay (demo)" } else { "tokenwatch overlay" }
+    if crate::demo::on() {
+        "tokenwatch overlay (demo)"
+    } else {
+        "tokenwatch overlay"
+    }
 }
 
 fn id() -> ViewportId {
@@ -51,7 +55,7 @@ fn id() -> ViewportId {
 
 /// The overlay window is a fixed, invisible canvas; only the pill inside it
 /// (and the matching window region) changes size.
-const WINDOW: Vec2 = Vec2::new(520.0, 178.0);
+const WINDOW: Vec2 = Vec2::new(520.0, 222.0);
 
 fn win_size(_expanded: bool) -> Vec2 {
     WINDOW + Vec2::splat(MARGIN * 2.0)
@@ -163,8 +167,11 @@ impl Island {
         // ---- data ----
         let (events, generation, mut limits) = {
             let s = self.snap.lock().unwrap();
-            let mut l: Vec<Limit> =
-                s.claude_limits.as_ref().map(|c| c.limits.clone()).unwrap_or_default();
+            let mut l: Vec<Limit> = s
+                .claude_limits
+                .as_ref()
+                .map(|c| c.limits.clone())
+                .unwrap_or_default();
             l.extend(s.codex_limits.iter().cloned());
             (s.events.clone(), s.generation, l)
         };
@@ -178,7 +185,9 @@ impl Island {
             &self.pricing,
             now,
         );
-        let live = events.last().is_some_and(|e| now - e.ts < Duration::seconds(90));
+        let live = events
+            .last()
+            .is_some_and(|e| now - e.ts < Duration::seconds(90));
         let burn: u64 = events
             .iter()
             .rev()
@@ -195,14 +204,19 @@ impl Island {
         // so poll the OS cursor instead (cheap; ~16 checks a second).
         ctx.request_repaint_after(std::time::Duration::from_millis(60));
         let last_pill = *self.last_pill.lock().unwrap();
-        let over_pill = match (cursor_in_window(self.hwnd.load(Ordering::SeqCst)), last_pill) {
+        let over_pill = match (
+            cursor_in_window(self.hwnd.load(Ordering::SeqCst)),
+            last_pill,
+        ) {
             (Some((x, y)), Some(r)) => {
                 let ppp = ctx.pixels_per_point();
                 r.expand(1.0).contains(Pos2::new(x / ppp, y / ppp))
             }
             // No cursor polling on this platform. (On Windows egui's pointer can
             // be left over from a previous overlay window, so don't trust it.)
-            (None, Some(r)) if !cfg!(windows) => ctx.input(|i| i.pointer.hover_pos()).is_some_and(|p| r.contains(p)),
+            (None, Some(r)) if !cfg!(windows) => ctx
+                .input(|i| i.pointer.hover_pos())
+                .is_some_and(|p| r.contains(p)),
             _ => false,
         };
         let hovered = over_pill
@@ -241,19 +255,36 @@ impl Island {
             None => 0.0,
         };
         let collapsed_w = PAD
-            + DOT + 8.0 + g_total.size().x + 5.0 + g_today.size().x
-            + 16.0 + DOT + DOT_GAP + g_claude.size().x
-            + 12.0 + DOT + DOT_GAP + g_codex.size().x
-            + 16.0 + g_cost.size().x
+            + DOT
+            + 8.0
+            + g_total.size().x
+            + 5.0
+            + g_today.size().x
+            + 16.0
+            + DOT
+            + DOT_GAP
+            + g_claude.size().x
+            + 12.0
+            + DOT
+            + DOT_GAP
+            + g_codex.size().x
+            + 16.0
+            + g_cost.size().x
             + ring_w
             + PAD;
         let collapsed = Vec2::new(collapsed_w.ceil(), COLLAPSED.y);
         let collapsed = Vec2::new(collapsed.x.min(WINDOW.x), collapsed.y);
-        let expanded = Vec2::new(EXPANDED.x.max(collapsed.x), EXPANDED.y);
+        let expanded = Vec2::new(
+            EXPANDED.x.max(collapsed.x),
+            EXPANDED.y + 22. * ((agg.gemini.count > 0) as u8 + (agg.open.count > 0) as u8) as f32,
+        );
 
         // ---- pill ----
         let win = ui.max_rect();
-        let size = Vec2::new(lerp(collapsed.x, expanded.x, t), lerp(collapsed.y, expanded.y, t));
+        let size = Vec2::new(
+            lerp(collapsed.x, expanded.x, t),
+            lerp(collapsed.y, expanded.y, t),
+        );
         let pill = Rect::from_min_size(
             Pos2::new((win.center().x - size.x / 2.0).round(), win.top() + MARGIN),
             size,
@@ -268,7 +299,13 @@ impl Island {
         // never moves or resizes, so the animation stays smooth.
         let ppp = ctx.pixels_per_point();
         let px = |v: f32| (v * ppp).round() as i32;
-        let shape = [px(pill.left()), px(pill.top()), px(pill.right()), px(pill.bottom()), px(radius * 2.0)];
+        let shape = [
+            px(pill.left()),
+            px(pill.top()),
+            px(pill.right()),
+            px(pill.bottom()),
+            px(radius * 2.0),
+        ];
         let mut last = self.region.lock().unwrap();
         if *last != Some(shape) && set_region(self.hwnd.load(Ordering::SeqCst), shape) {
             *last = Some(shape);
@@ -288,12 +325,19 @@ impl Island {
                 p.galley_with_override_text_color(Pos2::new(*x, cy - g.size().y / 2.0), g, a(col));
                 *x += w;
             };
-            p.circle_filled(Pos2::new(x + DOT / 2.0, cy), 4.0, a(if live { GREEN } else { SUBTLE }));
+            p.circle_filled(
+                Pos2::new(x + DOT / 2.0, cy),
+                4.0,
+                a(if live { GREEN } else { SUBTLE }),
+            );
             x += DOT + 8.0;
             text(&mut x, g_total, TEXT);
             x += 5.0;
             text(&mut x, g_today, MUTED);
-            for (i, (g, col)) in [(g_claude, CLAUDE), (g_codex, CODEX)].into_iter().enumerate() {
+            for (i, (g, col)) in [(g_claude, CLAUDE), (g_codex, CODEX)]
+                .into_iter()
+                .enumerate()
+            {
                 x += if i == 0 { 16.0 } else { 12.0 };
                 p.circle_filled(Pos2::new(x + DOT / 2.0, cy), 3.5, a(col));
                 x += DOT + DOT_GAP;
@@ -318,22 +362,56 @@ impl Island {
             let right = pill.right() - 22.0;
             let mut y = pill.top() + 24.0;
 
-            p.circle_filled(Pos2::new(left + 3.0, y), 4.0, c(if live { GREEN } else { SUBTLE }));
-            p.text(Pos2::new(left + 14.0, y), Align2::LEFT_CENTER, "Today", semibold(14.0), c(TEXT));
+            p.circle_filled(
+                Pos2::new(left + 3.0, y),
+                4.0,
+                c(if live { GREEN } else { SUBTLE }),
+            );
+            p.text(
+                Pos2::new(left + 14.0, y),
+                Align2::LEFT_CENTER,
+                "Today",
+                semibold(14.0),
+                c(TEXT),
+            );
             p.text(
                 Pos2::new(right, y),
                 Align2::RIGHT_CENTER,
-                format!("{}  ·  {}", fmt_tokens(agg.total.total()), fmt_cost(&agg.total)),
+                format!(
+                    "{}  ·  {}",
+                    fmt_tokens(agg.total.total()),
+                    fmt_cost(&agg.total)
+                ),
                 semibold(14.0),
                 c(TEXT),
             );
             y += 28.0;
 
-            for (src, tot) in [(Source::Claude, &agg.claude), (Source::Codex, &agg.codex)] {
-                let col = if src == Source::Claude { CLAUDE } else { CODEX };
+            for (src, tot) in [
+                (Source::Claude, &agg.claude),
+                (Source::Codex, &agg.codex),
+                (Source::Gemini, &agg.gemini),
+                (Source::OpenCode, &agg.open),
+            ] {
+                if matches!(src, Source::Gemini | Source::OpenCode) && tot.count == 0 {
+                    continue;
+                }
+                let col = crate::ui::source_color(src);
                 p.circle_filled(Pos2::new(left + 3.0, y), 3.5, c(col));
-                p.text(Pos2::new(left + 14.0, y), Align2::LEFT_CENTER, src.label(), regular(13.0), c(MUTED));
-                p.text(Pos2::new(right, y), Align2::RIGHT_CENTER, fmt_cost(tot), regular(13.0), c(MUTED));
+                p.text(
+                    Pos2::new(left + 14.0, y),
+                    Align2::LEFT_CENTER,
+                    src.label(),
+                    regular(13.0),
+                    c(MUTED),
+                );
+                p.text(
+                    Pos2::new(right, y),
+                    Align2::RIGHT_CENTER,
+                    fmt_cost(tot),
+                    regular(13.0),
+                    c(MUTED),
+                );
                 p.text(
                     Pos2::new(right - 70.0, y),
                     Align2::RIGHT_CENTER,
@@ -349,7 +427,10 @@ impl Island {
             // Room for three: Claude's 5-hour window, Claude's tightest weekly
             // limit, and Codex's tightest limit.
             let max_of = |f: &dyn Fn(&&Limit) -> bool| {
-                limits.iter().filter(f).max_by(|a, b| a.used_percent.total_cmp(&b.used_percent))
+                limits
+                    .iter()
+                    .filter(f)
+                    .max_by(|a, b| a.used_percent.total_cmp(&b.used_percent))
             };
             let mut shown: Vec<&Limit> = [
                 max_of(&|l| l.source == Source::Claude && l.window_minutes == 300),
@@ -361,17 +442,24 @@ impl Island {
             .collect();
             // Make sure the chosen limit is visible, in its usual slot if possible.
             if let Some(g) = limits.iter().find(|l| Some(l.key()) == chosen)
-                && !shown.iter().any(|l| l.key() == g.key()) {
-                    match shown.iter().position(|l| {
-                        l.source == g.source && (l.window_minutes == 300) == (g.window_minutes == 300)
-                    }) {
-                        Some(i) => shown[i] = g,
-                        None if shown.len() < 3 => shown.push(g),
-                        None => shown[2] = g,
-                    }
+                && !shown.iter().any(|l| l.key() == g.key())
+            {
+                match shown.iter().position(|l| {
+                    l.source == g.source && (l.window_minutes == 300) == (g.window_minutes == 300)
+                }) {
+                    Some(i) => shown[i] = g,
+                    None if shown.len() < 3 => shown.push(g),
+                    None => shown[2] = g,
                 }
+            }
             if shown.is_empty() {
-                p.text(Pos2::new(left, y + 8.0), Align2::LEFT_CENTER, "No limit data yet", regular(12.0), c(SUBTLE));
+                p.text(
+                    Pos2::new(left, y + 8.0),
+                    Align2::LEFT_CENTER,
+                    "No limit data yet",
+                    regular(12.0),
+                    c(SUBTLE),
+                );
             } else {
                 let gap = 14.0;
                 let w = (right - left - gap * (shown.len() as f32 - 1.0)) / shown.len() as f32;
@@ -380,9 +468,16 @@ impl Island {
                     // Click a limit to show it in the collapsed gauge; click
                     // the chosen one again to go back to auto.
                     let is_chosen = chosen.as_deref() == Some(l.key().as_str());
-                    let cell = Rect::from_min_size(Pos2::new(x0 - 6.0, y - 10.0), Vec2::new(w + 12.0, 44.0));
+                    let cell = Rect::from_min_size(
+                        Pos2::new(x0 - 6.0, y - 10.0),
+                        Vec2::new(w + 12.0, 44.0),
+                    );
                     if a_big > 0.9 {
-                        let r = ui.interact(cell, egui::Id::unique(("island-limit", i)), Sense::click());
+                        let r = ui.interact(
+                            cell,
+                            egui::Id::unique(("island-limit", i)),
+                            Sense::click(),
+                        );
                         if r.hovered() {
                             ctx.set_cursor_icon(egui::CursorIcon::PointingHand);
                             p.rect_filled(cell, 6, c(Color32::from_white_alpha(10)));
@@ -394,7 +489,12 @@ impl Island {
                         }
                     }
                     if is_chosen {
-                        p.rect_stroke(cell, 6, Stroke::new(1.0, c(BORDER)), egui::StrokeKind::Inside);
+                        p.rect_stroke(
+                            cell,
+                            6,
+                            Stroke::new(1.0, c(BORDER)),
+                            egui::StrokeKind::Inside,
+                        );
                     }
                     p.text(
                         Pos2::new(x0, y),
@@ -438,7 +538,13 @@ impl Island {
                 regular(12.0),
                 c(SUBTLE),
             );
-            let hide = p.text(Pos2::new(right, fy), Align2::RIGHT_CENTER, "Hide", regular(12.0), c(MUTED));
+            let hide = p.text(
+                Pos2::new(right, fy),
+                Align2::RIGHT_CENTER,
+                "Hide",
+                regular(12.0),
+                c(MUTED),
+            );
             let open = p.text(
                 Pos2::new(hide.left() - 16.0, fy),
                 Align2::RIGHT_CENTER,
@@ -447,14 +553,25 @@ impl Island {
                 c(MUTED),
             );
             if a_big > 0.9 {
-                let r_open = ui.interact(open.expand(4.0), egui::Id::unique("island-open"), Sense::click());
-                let r_hide = ui.interact(hide.expand(4.0), egui::Id::unique("island-hide"), Sense::click());
+                let r_open = ui.interact(
+                    open.expand(4.0),
+                    egui::Id::unique("island-open"),
+                    Sense::click(),
+                );
+                let r_hide = ui.interact(
+                    hide.expand(4.0),
+                    egui::Id::unique("island-hide"),
+                    Sense::click(),
+                );
                 for r in [&r_open, &r_hide] {
                     if r.hovered() {
                         ctx.set_cursor_icon(egui::CursorIcon::PointingHand);
                         let rr = r.rect.shrink(4.0);
                         p.line_segment(
-                            [Pos2::new(rr.left(), rr.bottom() + 1.0), Pos2::new(rr.right(), rr.bottom() + 1.0)],
+                            [
+                                Pos2::new(rr.left(), rr.bottom() + 1.0),
+                                Pos2::new(rr.right(), rr.bottom() + 1.0),
+                            ],
                             Stroke::new(1.0, MUTED),
                         );
                     }
@@ -498,7 +615,10 @@ fn ring(p: &egui::Painter, c: Pos2, r: f32, l: &Limit, alpha: f32) {
                 Pos2::new(c.x + r * a.cos(), c.y + r * a.sin())
             })
             .collect();
-        p.add(Shape::line(pts, Stroke::new(2.5, limit_color(l).gamma_multiply(alpha))));
+        p.add(Shape::line(
+            pts,
+            Stroke::new(2.5, limit_color(l).gamma_multiply(alpha)),
+        ));
     }
 }
 
@@ -508,11 +628,11 @@ fn ring(p: &egui::Painter, c: Pos2, r: f32, l: &Limit, alpha: f32) {
 #[cfg(windows)]
 fn native_style() -> isize {
     use windows_sys::Win32::Graphics::Dwm::{
-        DwmSetWindowAttribute, DWMWA_BORDER_COLOR, DWMWA_COLOR_NONE,
-        DWMWA_WINDOW_CORNER_PREFERENCE, DWMWCP_DONOTROUND,
+        DWMWA_BORDER_COLOR, DWMWA_COLOR_NONE, DWMWA_WINDOW_CORNER_PREFERENCE, DWMWCP_DONOTROUND,
+        DwmSetWindowAttribute,
     };
     use windows_sys::Win32::UI::WindowsAndMessaging::{
-        FindWindowW, GetWindowLongPtrW, SetWindowLongPtrW, GWL_EXSTYLE, WS_EX_NOACTIVATE,
+        FindWindowW, GWL_EXSTYLE, GetWindowLongPtrW, SetWindowLongPtrW, WS_EX_NOACTIVATE,
     };
     let title: Vec<u16> = title().encode_utf16().chain(std::iter::once(0)).collect();
     unsafe {
@@ -587,14 +707,19 @@ fn window_exists(_: isize) -> bool {
 fn anchor(hwnd: isize, ppp: f32) {
     use windows_sys::Win32::Foundation::RECT;
     use windows_sys::Win32::UI::WindowsAndMessaging::{
-        GetSystemMetrics, GetWindowRect, SetWindowPos, SM_CXSCREEN, SWP_NOACTIVATE, SWP_NOSIZE,
-        SWP_NOZORDER,
+        GetSystemMetrics, GetWindowRect, SM_CXSCREEN, SWP_NOACTIVATE, SWP_NOSIZE, SWP_NOZORDER,
+        SetWindowPos,
     };
     if hwnd == 0 {
         return;
     }
     unsafe {
-        let mut rc = RECT { left: 0, top: 0, right: 0, bottom: 0 };
+        let mut rc = RECT {
+            left: 0,
+            top: 0,
+            right: 0,
+            bottom: 0,
+        };
         if GetWindowRect(hwnd as _, &mut rc) == 0 {
             return;
         }
@@ -620,7 +745,12 @@ fn cursor_in_window(hwnd: isize) -> Option<(f32, f32)> {
     }
     unsafe {
         let mut pt = POINT { x: 0, y: 0 };
-        let mut rc = RECT { left: 0, top: 0, right: 0, bottom: 0 };
+        let mut rc = RECT {
+            left: 0,
+            top: 0,
+            right: 0,
+            bottom: 0,
+        };
         if GetCursorPos(&mut pt) == 0 || GetWindowRect(hwnd as _, &mut rc) == 0 {
             return None;
         }
@@ -632,4 +762,3 @@ fn cursor_in_window(hwnd: isize) -> Option<(f32, f32)> {
 fn cursor_in_window(_: isize) -> Option<(f32, f32)> {
     None
 }
-

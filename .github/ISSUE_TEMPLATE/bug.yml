@@ -1,0 +1,25 @@
+name: Bug report
+description: Report broken behavior
+body:
+  - type: markdown
+    attributes:
+      value: |
+        **This issue will be public.** Remove tokens, credentials, private paths, project names and conversation contents. Use synthetic examples. Report security issues privately as described in SECURITY.md.
+  - type: textarea
+    attributes:
+      label: Environment
+      description: OS, tokenwatch version and tool version
+    validations:
+      required: true
+  - type: textarea
+    attributes:
+      label: Steps
+      description: How can we reproduce the issue using made-up data?
+    validations:
+      required: true
+  - type: textarea
+    attributes:
+      label: Result
+      description: What happened and what did you expect?
+    validations:
+      required: true

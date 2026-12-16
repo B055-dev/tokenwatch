@@ -1,0 +1,19 @@
+name: Feature request
+description: Suggest a change
+body:
+  - type: markdown
+    attributes:
+      value: |
+        **This issue will be public.** Remove tokens, credentials, private paths, project names and conversation contents. Use synthetic examples. Report security issues privately as described in SECURITY.md.
+  - type: textarea
+    attributes:
+      label: Problem
+      description: What are you trying to do?
+    validations:
+      required: true
+  - type: textarea
+    attributes:
+      label: Proposal
+      description: How would you like tokenwatch to help?
+    validations:
+      required: true

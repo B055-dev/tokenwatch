@@ -62,7 +62,11 @@ fn load_fonts(ctx: &egui::Context) {
             loaded.push(*name);
         }
     }
-    let base = fonts.families.get(&FontFamily::Proportional).cloned().unwrap_or_default();
+    let base = fonts
+        .families
+        .get(&FontFamily::Proportional)
+        .cloned()
+        .unwrap_or_default();
     let mut prop = base.clone();
     if loaded.contains(&"ui") {
         prop.insert(0, "ui".into());
@@ -74,7 +78,9 @@ fn load_fonts(ctx: &egui::Context) {
         semi.insert(0, "ui".into());
     }
     fonts.families.insert(FontFamily::Proportional, prop);
-    fonts.families.insert(FontFamily::Name("semibold".into()), semi);
+    fonts
+        .families
+        .insert(FontFamily::Name("semibold".into()), semi);
     ctx.set_fonts(fonts);
 }
 
@@ -140,5 +146,9 @@ pub fn icon() -> egui::IconData {
             rgba[(y * N + x) * 4..][..4].copy_from_slice(&c);
         }
     }
-    egui::IconData { rgba, width: N as u32, height: N as u32 }
+    egui::IconData {
+        rgba,
+        width: N as u32,
+        height: N as u32,
+    }
 }

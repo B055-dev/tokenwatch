@@ -63,7 +63,26 @@ mod imp {
 #[cfg(not(windows))]
 mod imp {
     pub fn acquire() -> bool {
-        true
+        static LOCK: std::sync::OnceLock<std::fs::File> = std::sync::OnceLock::new();
+        let Some(dir) = dirs::data_local_dir().map(|p| p.join("tokenwatch")) else {
+            return true;
+        };
+        let _ = std::fs::create_dir_all(&dir);
+        let Ok(file) = std::fs::File::options()
+            .create(true)
+            .append(true)
+            .open(dir.join("instance.lock"))
+        else {
+            return true;
+        };
+        match file.try_lock() {
+            Ok(()) => {
+                let _ = LOCK.set(file);
+                true
+            }
+            Err(std::fs::TryLockError::WouldBlock) => false,
+            Err(_) => true,
+        }
     }
     pub fn listen(_: impl Fn() + Send + 'static) {}
 }

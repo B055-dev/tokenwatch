@@ -1,10 +1,9 @@
 //! `TOKENWATCH_DEMO=1`: run with made-up usage, for screenshots and UI work.
 //!
-//! Reads no logs and no login, saves no preferences, and can run next to a
+//! Reads no logs, saves no preferences, and can run next to a
 //! real copy of the app.
 
 use crate::claude_link::{ClaudeLimits, LinkState};
-use crate::claude_usage::{Fetch, Status};
 use crate::usage::{Event, Limit, Source};
 use crate::{Prefs, Snapshot};
 use chrono::{DateTime, Duration, Local};
@@ -16,7 +15,11 @@ pub fn on() -> bool {
 }
 
 pub fn prefs() -> Prefs {
-    Prefs { overlay: true, claude_api: true, tray: false, overlay_limit: None }
+    Prefs {
+        overlay: true,
+        tray: false,
+        ..Default::default()
+    }
 }
 
 /// Small deterministic generator, so screenshots are repeatable.
@@ -44,6 +47,7 @@ fn event(rng: &mut Rng, ts: DateTime<Local>) -> Event {
         ts,
         source,
         model: model.into(),
+        project: ["Atlas", "Orchard", "Workbench"][rng.range(0, 3) as usize].into(),
         input: rng.range(200, 4_000),
         output: rng.range(150, 2_500),
         cache_write: if claude { rng.range(500, 9_000) } else { 0 },
@@ -55,16 +59,23 @@ pub fn snapshot() -> Snapshot {
     let now = Local::now();
     let mut rng = Rng(0x9E37_79B9_7F4A_7C15);
     let mut events = Vec::new();
-    for day in 1..30 {
+    for day in 1..60 {
         // Busier weeks and quieter days, but never an exact pattern.
-        let count = if day % 7 < 2 { rng.range(15, 60) } else { rng.range(110, 320) };
+        let count = if day % 7 < 2 {
+            rng.range(15, 60)
+        } else {
+            rng.range(110, 320)
+        };
         for _ in 0..count {
             let ago = Duration::days(day) + Duration::minutes(rng.range(0, 600) as i64);
             events.push(event(&mut rng, now - ago));
         }
     }
     // Today: spread from midnight until now, with the last one just now.
-    let midnight = now.date_naive().and_hms_opt(0, 0, 0).and_then(|t| t.and_local_timezone(Local).earliest());
+    let midnight = now
+        .date_naive()
+        .and_hms_opt(0, 0, 0)
+        .and_then(|t| t.and_local_timezone(Local).earliest());
     let secs = midnight.map_or(3600, |m| (now - m).num_seconds().max(60)) as u64;
     for _ in 0..180 {
         let ago = Duration::seconds(rng.range(0, secs) as i64);
@@ -83,14 +94,30 @@ pub fn snapshot() -> Snapshot {
     };
     let claude = vec![
         limit(Source::Claude, "5-hour", 300, 42.0, Duration::minutes(134)),
-        limit(Source::Claude, "Weekly", 10080, 61.0, Duration::minutes(4_510)),
+        limit(
+            Source::Claude,
+            "Weekly",
+            10080,
+            61.0,
+            Duration::minutes(4_510),
+        ),
     ];
     Snapshot {
         events: Arc::new(events),
-        codex_limits: vec![limit(Source::Codex, "Weekly", 10080, 28.0, Duration::minutes(7_390))],
-        claude_limits: Some(ClaudeLimits { limits: claude.clone(), updated_at: Some(now) }),
-        claude_api: Some(Fetch { status: Status::Ok, limits: claude, fetched_at: now, next_at: None }),
-        link: Some(LinkState::NotConnected),
+        codex_limits: vec![limit(
+            Source::Codex,
+            "Weekly",
+            10080,
+            28.0,
+            Duration::minutes(7_390),
+        )],
+        claude_limits: Some(ClaudeLimits {
+            desktop: false,
+            limits: claude,
+            updated_at: Some(now),
+        }),
+        desktop_enabled: false,
+        link: Some(LinkState::Connected),
         generation: 1,
         last_scan: Some(now),
     }
