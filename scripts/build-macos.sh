@@ -36,3 +36,14 @@ EOF
 plutil -lint "$app/Contents/Info.plist"
 codesign --force --sign - "$app"
 printf 'Built %s/%s\n' "$PWD" "$app"
+
+if [ "$profile" = release ]; then
+    dmg_stage=$(mktemp -d "${TMPDIR:-/tmp}/tokenwatch-dmg.XXXXXX")
+    trap 'rm -rf "$dmg_stage"' 0
+    ditto "$app" "$dmg_stage/Token Watch.app"
+    ln -s /Applications "$dmg_stage/Applications"
+    dmg="target/release/tokenwatch-macos-arm64.dmg"
+    hdiutil create -volname "Token Watch" -srcfolder "$dmg_stage" -ov -format UDZO "$dmg"
+    hdiutil verify "$dmg"
+    printf 'Built %s/%s\n' "$PWD" "$dmg"
+fi

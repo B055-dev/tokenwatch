@@ -33,14 +33,13 @@ Get the file for your system from the [latest release](../../releases/latest):
 | System | File | Status |
 |---|---|---|
 | Windows (x64) | `tokenwatch-windows-x64.exe` | Tested on Windows 11 |
-| macOS (Apple silicon app) | `tokenwatch-macos-arm64.zip` | Local app bundle smoke-tested; see below |
-| macOS (Apple silicon CLI binary) | `tokenwatch-macos-arm64` | Standalone executable |
+| macOS (Apple silicon) | `tokenwatch-macos-arm64.dmg` | Local app bundle smoke-tested; see below |
 | Linux (x64) | `tokenwatch-linux-x64` | **Untested** |
 
 > [!WARNING]
 > Linux builds have not been tested interactively. macOS testing covers a local app bundle on Apple silicon: dashboard, live usage, overlay expansion/collapse and restoring a hidden window through a second launch. Login startup and notifications still need verification.
 
-On macOS, extract the ZIP and open `Token Watch.app`. The standalone binaries are single files with no installer, so put them wherever you like. On macOS and Linux, make standalone binaries executable first with `chmod +x`.
+On macOS, open the DMG and drag `Token Watch.app` to Applications. The Windows and Linux binaries are single files with no installer, so put them wherever you like. On Linux, make the binary executable first with `chmod +x`.
 
 Windows or macOS may warn you when opening an unsigned build. If you'd rather not run an unsigned binary, build it yourself.
 
@@ -61,7 +60,7 @@ sh scripts/build-macos.sh
 open "target/release/Token Watch.app"
 ```
 
-The script uses the macOS command-line tools to sign the local build with an ad hoc signature. Pass `debug` for a development build. Keep the app at a stable path before enabling **Open at login** or connecting a Claude status line.
+The script uses the macOS command-line tools to sign the local build with an ad hoc signature and creates `target/release/tokenwatch-macos-arm64.dmg`. Pass `debug` for a development app without a DMG. Keep the app at a stable path before enabling **Open at login** or connecting a Claude status line.
 
 For builds with SHA256SUMS, compare the hash of your binary against that file. See [release verification](docs/RELEASING.md) for commands and signing information.
 
