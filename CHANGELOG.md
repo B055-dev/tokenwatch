@@ -1,5 +1,14 @@
 # Changelog
 
+## 0.2.2
+
+- Fixed the macOS overlay's squared edges with a transparent background and rounded corners in both sizes.
+- Smoothed macOS hover transitions by keeping the native window at a fixed size, tracking the cursor directly and passing clicks outside the pill through to the desktop.
+- Restored hidden windows when launching a second copy on macOS and Linux.
+- Added a Finder-launchable macOS app bundle, a build script and a downloadable Apple silicon ZIP archive. The local build uses Apple's native strip tool and an ad hoc signature.
+
+Quit tokenwatch before replacing it. Extract `tokenwatch-macos-arm64.zip` and open `Token Watch.app`. The app is not notarized. Keep it at a stable path before enabling Open at login or reconnecting the Claude status line. Login startup and notifications still need macOS testing.
+
 ## 0.2.1
 
 - Hid the “Reset unavailable” label when Claude has no reset time. Countdown timers still appear when a source provides a reset time.

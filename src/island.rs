@@ -115,6 +115,7 @@ pub fn show(ctx: &egui::Context, island: &Arc<Island>) {
         .with_always_on_top()
         .with_taskbar(false)
         .with_resizable(false)
+        .with_transparent(cfg!(target_os = "macos"))
         .with_inner_size(win_size(true));
     let isl = island.clone();
     ctx.show_viewport_deferred(id(), builder, move |ui, _| isl.ui(ui));
@@ -202,7 +203,9 @@ impl Island {
         // Hover = the real cursor is over the pill drawn last frame. Window
         // pointer events are unreliable for a shaped, non-activating window,
         // so poll the OS cursor instead (cheap; ~16 checks a second).
-        ctx.request_repaint_after(std::time::Duration::from_millis(60));
+        ctx.request_repaint_after(std::time::Duration::from_millis(
+            if cfg!(target_os = "macos") { 16 } else { 60 },
+        ));
         let last_pill = *self.last_pill.lock().unwrap();
         let over_pill = match (
             cursor_in_window(self.hwnd.load(Ordering::SeqCst)),
@@ -229,7 +232,11 @@ impl Island {
         let t = ctx.animate_bool_with_time_and_easing(
             egui::Id::unique(("island-t", self.epoch.load(Ordering::SeqCst))),
             hovered,
-            0.32,
+            if cfg!(target_os = "macos") {
+                0.22
+            } else {
+                0.32
+            },
             easing::cubic_out,
         );
 
@@ -280,16 +287,31 @@ impl Island {
         );
 
         // ---- pill ----
-        let win = ui.max_rect();
         let size = Vec2::new(
             lerp(collapsed.x, expanded.x, t),
             lerp(collapsed.y, expanded.y, t),
         );
-        let pill = Rect::from_min_size(
-            Pos2::new((win.center().x - size.x / 2.0).round(), win.top() + MARGIN),
-            size,
-        );
+        // Linux lacks clipping or native hit testing, so resize its canvas.
+        // macOS uses a fixed transparent canvas to avoid AppKit resize stalls.
+        #[cfg(not(any(windows, target_os = "macos")))]
+        {
+            let window_size = size.ceil() + Vec2::splat(MARGIN * 2.0);
+            ctx.send_viewport_cmd(ViewportCommand::InnerSize(window_size));
+            if let Some(mon) = ctx.input(|i| i.viewport().monitor_size) {
+                ctx.send_viewport_cmd(ViewportCommand::OuterPosition(Pos2::new(
+                    ((mon.x - window_size.x) / 2.0).round(),
+                    TOP_OFFSET,
+                )));
+            }
+        }
+        #[cfg(any(windows, target_os = "macos"))]
+        let left = (ui.max_rect().center().x - size.x / 2.0).round();
+        #[cfg(not(any(windows, target_os = "macos")))]
+        let left = ui.max_rect().left() + MARGIN;
+        let pill = Rect::from_min_size(Pos2::new(left, ui.max_rect().top() + MARGIN), size);
         let radius = lerp(collapsed.y / 2.0, 26.0, t);
+        #[cfg(target_os = "macos")]
+        macos_hit_test(pill, radius, ctx.pixels_per_point());
         *self.last_pill.lock().unwrap() = Some(pill);
         let p = ui.painter().with_clip_rect(pill);
         p.rect_filled(pill, CornerRadius::same(radius as u8), Color32::BLACK);
@@ -758,7 +780,47 @@ fn cursor_in_window(hwnd: isize) -> Option<(f32, f32)> {
     }
 }
 
-#[cfg(not(windows))]
+#[cfg(target_os = "macos")]
+fn macos_window() -> Option<objc2::rc::Retained<objc2_app_kit::NSWindow>> {
+    let mtm = objc2::MainThreadMarker::new()?;
+    objc2_app_kit::NSApplication::sharedApplication(mtm)
+        .windows()
+        .iter()
+        .find(|window| window.title().to_string() == title())
+}
+
+// Poll AppKit even while the transparent canvas ignores mouse events. This
+// lets hovering the pill reactivate input without intercepting the desktop.
+#[cfg(target_os = "macos")]
+fn macos_hit_test(pill: Rect, radius: f32, ppp: f32) {
+    if let Some(window) = macos_window() {
+        let point = window.mouseLocationOutsideOfEventStream();
+        let scale = window.backingScaleFactor() as f32 / ppp;
+        let pos = Pos2::new(
+            point.x as f32 * scale,
+            (window.frame().size.height - point.y) as f32 * scale,
+        );
+        let inner = pill.shrink(radius);
+        let nearest = inner.clamp(pos);
+        let inside = pill.contains(pos) && nearest.distance_sq(pos) <= radius * radius;
+        if window.ignoresMouseEvents() == inside {
+            window.setIgnoresMouseEvents(!inside);
+        }
+    }
+}
+
+#[cfg(target_os = "macos")]
+fn cursor_in_window(_: isize) -> Option<(f32, f32)> {
+    let window = macos_window()?;
+    let point = window.mouseLocationOutsideOfEventStream();
+    let scale = window.backingScaleFactor() as f32;
+    Some((
+        point.x as f32 * scale,
+        (window.frame().size.height - point.y) as f32 * scale,
+    ))
+}
+
+#[cfg(not(any(windows, target_os = "macos")))]
 fn cursor_in_window(_: isize) -> Option<(f32, f32)> {
     None
 }

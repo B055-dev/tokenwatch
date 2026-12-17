@@ -33,13 +33,14 @@ Get the file for your system from the [latest release](../../releases/latest):
 | System | File | Status |
 |---|---|---|
 | Windows (x64) | `tokenwatch-windows-x64.exe` | Tested on Windows 11 |
-| macOS (Apple silicon) | `tokenwatch-macos-arm64` | **Untested** |
+| macOS (Apple silicon app) | `tokenwatch-macos-arm64.zip` | Local app bundle smoke-tested; see below |
+| macOS (Apple silicon CLI binary) | `tokenwatch-macos-arm64` | Standalone executable |
 | Linux (x64) | `tokenwatch-linux-x64` | **Untested** |
 
 > [!WARNING]
-> The macOS and Linux builds have not been tested interactively.
+> Linux builds have not been tested interactively. macOS testing covers a local app bundle on Apple silicon: dashboard, live usage, overlay expansion/collapse and restoring a hidden window through a second launch. Login startup and notifications still need verification.
 
-It's a single file with no installer, so put it wherever you like. On macOS and Linux, make it executable first with `chmod +x`.
+On macOS, extract the ZIP and open `Token Watch.app`. The standalone binaries are single files with no installer, so put them wherever you like. On macOS and Linux, make standalone binaries executable first with `chmod +x`.
 
 Windows or macOS may warn you when opening an unsigned build. If you'd rather not run an unsigned binary, build it yourself.
 
@@ -52,6 +53,15 @@ cargo build --release --locked
 ```
 
 The binary is `target/release/tokenwatch` (`tokenwatch.exe` on Windows). On Linux, install the packages listed in [ci.yml](.github/workflows/ci.yml) first.
+
+On macOS, build a Finder-launchable app bundle with:
+
+```sh
+sh scripts/build-macos.sh
+open "target/release/Token Watch.app"
+```
+
+The script uses the macOS command-line tools to sign the local build with an ad hoc signature. Pass `debug` for a development build. Keep the app at a stable path before enabling **Open at login** or connecting a Claude status line.
 
 For builds with SHA256SUMS, compare the hash of your binary against that file. See [release verification](docs/RELEASING.md) for commands and signing information.
 
@@ -102,7 +112,7 @@ Click the gear icon in the top-right corner.
 | **Offline mode** | Off | Pauses price downloads and release checks. In-flight requests can finish. Restart online to refresh prices. |
 | **Check GitHub for updates** | Off | Check for a newer release on startup or choose **Check now**. Downloads are manual. |
 
-Only one copy runs at a time. On Windows, opening tokenwatch again brings the existing window forward.
+Only one copy runs at a time. Launching the executable again brings the existing window forward. On macOS, use `open -n "Token Watch.app"` to send a new launch to an already running app.
 
 ### Test notifications
 
@@ -156,10 +166,10 @@ tokenwatch checks known log files every 2 seconds and discovers new files every 
 
 | | Windows | macOS | Linux |
 |---|---|---|---|
-| **Tested by hand** | Yes, on Windows 11 | Not yet | Not yet |
+| **Tested by hand** | Yes, on Windows 11 | Dashboard and overlay, Apple silicon | Not yet |
 | **Tray icon** | Yes | Yes | No |
 | **Start at sign-in** | Yes | Yes | Yes |
-| **Overlay** | Yes | Rectangular background | Rectangular background |
+| **Overlay** | Yes | Rounded, transparent background | Rectangular background |
 
 If you try it on macOS or Linux, please open an issue to say how it went.
 

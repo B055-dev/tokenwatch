@@ -126,6 +126,9 @@ fn main() -> eframe::Result {
     let opts = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
             .with_visible(!start_hidden)
+            // Glow shares the root GL config with the overlay. macOS needs
+            // transparency enabled here as well as on the child viewport.
+            .with_transparent(cfg!(target_os = "macos"))
             .with_title("tokenwatch")
             .with_icon(Arc::new(theme::icon()))
             .with_inner_size([1060.0, 900.0])
@@ -319,6 +322,19 @@ pub struct App {
 
 impl App {
     fn new(ctx: &egui::Context, prefs: Prefs, start_hidden: bool) -> Self {
+        #[cfg(target_os = "macos")]
+        if let Some(mtm) = objc2::MainThreadMarker::new() {
+            // The shared GL configuration needs alpha for the overlay, but
+            // the dashboard and its native title bar remain opaque.
+            for window in objc2_app_kit::NSApplication::sharedApplication(mtm).windows() {
+                window.setOpaque(true);
+                window.setBackgroundColor(Some(
+                    &objc2_app_kit::NSColor::colorWithSRGBRed_green_blue_alpha(
+                        0.15, 0.15, 0.17, 1.0,
+                    ),
+                ));
+            }
+        }
         theme::apply(ctx);
         let start = if demo::on() {
             demo::snapshot()
@@ -692,8 +708,11 @@ impl App {
 
 impl eframe::App for App {
     fn clear_color(&self, _visuals: &egui::Visuals) -> [f32; 4] {
+        #[cfg(target_os = "macos")]
+        return [0.0, 0.0, 0.0, 0.0];
         // Opaque black: the overlay is shaped by its window region, so any
         // pixel exposed mid-animation matches the pill instead of flashing.
+        #[cfg(not(target_os = "macos"))]
         [0.0, 0.0, 0.0, 1.0]
     }
 

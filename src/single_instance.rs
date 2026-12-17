@@ -62,6 +62,11 @@ mod imp {
 
 #[cfg(not(windows))]
 mod imp {
+    use std::os::unix::net::UnixDatagram;
+    use std::sync::OnceLock;
+
+    static SHOW_SOCKET: OnceLock<UnixDatagram> = OnceLock::new();
+
     pub fn acquire() -> bool {
         static LOCK: std::sync::OnceLock<std::fs::File> = std::sync::OnceLock::new();
         let Some(dir) = dirs::data_local_dir().map(|p| p.join("tokenwatch")) else {
@@ -78,13 +83,37 @@ mod imp {
         match file.try_lock() {
             Ok(()) => {
                 let _ = LOCK.set(file);
+                let path = dir.join("instance.sock");
+                // The lock is held, so any socket left by a previous process
+                // is stale. Bind before starting the UI to queue early launches.
+                let _ = std::fs::remove_file(&path);
+                if let Ok(socket) = UnixDatagram::bind(path) {
+                    let _ = SHOW_SOCKET.set(socket);
+                }
                 true
             }
-            Err(std::fs::TryLockError::WouldBlock) => false,
+            Err(std::fs::TryLockError::WouldBlock) => {
+                if let Ok(socket) = UnixDatagram::unbound() {
+                    let _ = socket.send_to(b"show", dir.join("instance.sock"));
+                }
+                false
+            }
             Err(_) => true,
         }
     }
-    pub fn listen(_: impl Fn() + Send + 'static) {}
+    pub fn listen(on_show: impl Fn() + Send + 'static) {
+        let Some(socket) = SHOW_SOCKET.get() else {
+            return;
+        };
+        std::thread::spawn(move || {
+            let mut buf = [0; 16];
+            while let Ok(len) = socket.recv(&mut buf) {
+                if &buf[..len] == b"show" {
+                    on_show();
+                }
+            }
+        });
+    }
 }
 
 pub use imp::{acquire, listen};

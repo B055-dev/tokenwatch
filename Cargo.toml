@@ -1,6 +1,6 @@
 [package]
 name = "tokenwatch"
-version = "0.2.1"
+version = "0.2.2"
 repository = "https://github.com/B055-dev/tokenwatch"
 edition = "2024"
 description = "Live token usage, cost and plan limits for Claude Code and Codex, in a small native app"
@@ -31,6 +31,10 @@ windows-sys = { version = "0.101", features = ["Win32_Foundation", "Win32_Graphi
 # System tray (Windows and macOS; Linux builds skip the tray to avoid a GTK dependency).
 [target.'cfg(not(target_os = "linux"))'.dependencies]
 tray-icon = "0.28"
+
+[target.'cfg(target_os = "macos")'.dependencies]
+objc2 = "0.6.5"
+objc2-app-kit = { version = "0.3.2", default-features = false, features = ["std", "NSApplication", "NSWindow", "NSEvent", "NSColor"] }
 
 [profile.release]
 lto = "thin"

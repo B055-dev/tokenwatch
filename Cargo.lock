@@ -3654,13 +3654,15 @@ dependencies = [
 
 [[package]]
 name = "tokenwatch"
-version = "0.2.1"
+version = "0.2.2"
 dependencies = [
  "chrono",
  "dirs",
  "eframe",
  "memchr",
  "notify-rust",
+ "objc2 0.6.5",
+ "objc2-app-kit 0.3.2",
  "png",
  "rusqlite",
  "semver",
