@@ -4,7 +4,7 @@
 
 Live token usage, estimated cost and plan limits for **Claude Code** and **Codex**, in a small native desktop app. Experimental readers also support Gemini CLI and OpenCode.
 
-> **Upgrading to v0.2.0?** Quit tokenwatch from the tray before replacing the executable. Claude login support has been removed. Choose a [local limits source](#getting-started) if you used it. See the [changelog](CHANGELOG.md) for the full release notes.
+> **Upgrading to v0.2.1?** Quit tokenwatch from the tray before replacing the executable. Claude login support has been removed. Choose a [local limits source](#getting-started) if you used it. See the [changelog](CHANGELOG.md) for the full release notes.
 
 Like [`ccusage`](https://github.com/ryoppippi/ccusage), but with a GUI. Written in Rust with [egui](https://github.com/emilk/egui).
 

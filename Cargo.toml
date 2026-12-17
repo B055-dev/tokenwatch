@@ -1,6 +1,6 @@
 [package]
 name = "tokenwatch"
-version = "0.2.0"
+version = "0.2.1"
 repository = "https://github.com/B055-dev/tokenwatch"
 edition = "2024"
 description = "Live token usage, cost and plan limits for Claude Code and Codex, in a small native app"
@@ -21,12 +21,12 @@ serde = { version = "1.0.230", features = ["derive"] }
 serde_json = { version = "1.0.157", features = ["preserve_order"] }
 tempfile = "3.27.0"
 ureq = "3.6.0"
-walkdir = "2"
+walkdir = "3"
 
 [target."cfg(windows)".dependencies]
 png = "0.18.1"
-windows-registry = "0.6"
-windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_Graphics_Dwm", "Win32_Graphics_Gdi", "Win32_Security", "Win32_System_Console", "Win32_System_Registry", "Win32_System_Threading", "Win32_UI_WindowsAndMessaging"] }
+windows-registry = "0.101"
+windows-sys = { version = "0.101", features = ["Win32_Foundation", "Win32_Graphics_Dwm", "Win32_Graphics_Gdi", "Win32_Security", "Win32_System_Console", "Win32_System_Registry", "Win32_System_Threading", "Win32_UI_WindowsAndMessaging"] }
 
 # System tray (Windows and macOS; Linux builds skip the tray to avoid a GTK dependency).
 [target.'cfg(not(target_os = "linux"))'.dependencies]

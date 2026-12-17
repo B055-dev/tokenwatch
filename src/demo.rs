@@ -16,6 +16,7 @@ pub fn on() -> bool {
 
 pub fn prefs() -> Prefs {
     Prefs {
+        claude_desktop: true,
         overlay: true,
         tray: false,
         ..Default::default()
@@ -84,23 +85,17 @@ pub fn snapshot() -> Snapshot {
     events.push(event(&mut rng, now));
     events.sort_by_key(|e| e.ts);
 
-    let limit = |source, name: &str, window_minutes, used_percent, resets: Duration| Limit {
+    let limit = |source, name: &str, window_minutes, used_percent, resets_at| Limit {
         source,
         name: name.into(),
         window_minutes,
         used_percent,
-        resets_at: Some(now + resets),
+        resets_at,
         seen_at: Some(now),
     };
     let claude = vec![
-        limit(Source::Claude, "5-hour", 300, 42.0, Duration::minutes(134)),
-        limit(
-            Source::Claude,
-            "Weekly",
-            10080,
-            61.0,
-            Duration::minutes(4_510),
-        ),
+        limit(Source::Claude, "5-hour", 300, 42.0, None),
+        limit(Source::Claude, "Weekly", 10080, 61.0, None),
     ];
     Snapshot {
         events: Arc::new(events),
@@ -109,15 +104,15 @@ pub fn snapshot() -> Snapshot {
             "Weekly",
             10080,
             28.0,
-            Duration::minutes(7_390),
+            Some(now + Duration::minutes(7_390)),
         )],
         claude_limits: Some(ClaudeLimits {
-            desktop: false,
+            desktop: true,
             limits: claude,
             updated_at: Some(now),
         }),
-        desktop_enabled: false,
-        link: Some(LinkState::Connected),
+        desktop_enabled: true,
+        link: Some(LinkState::NotConnected),
         generation: 1,
         last_scan: Some(now),
     }

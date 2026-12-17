@@ -1,5 +1,13 @@
 # Changelog
 
+## 0.2.1
+
+- Hid the “Reset unavailable” label when Claude has no reset time. Countdown timers still appear when a source provides a reset time.
+- Updated the demo and README screenshots to show Claude Desktop snapshots.
+- Updated walkdir to 3.1.1 and windows-registry and windows-sys to 0.101.0.
+
+Quit tokenwatch from the tray before replacing the executable. Keep the same path if you use the Claude Code status line.
+
 ## 0.2.0
 
 - Removed Claude OAuth and direct plan polling. Claude Desktop history is a separate experimental opt-in, off by default. The terminal status line works independently.

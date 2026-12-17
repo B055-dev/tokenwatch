@@ -802,7 +802,6 @@ fn limit_row_inner(ui: &mut Ui, l: &Limit, now: DateTime<Local>) {
             |ui| {
                 let reset = match l.resets_at {
                     Some(r) if !expired => countdown(r, now),
-                    None if l.source == Source::Claude => "Reset unavailable".into(),
                     _ => String::new(),
                 };
                 ui.add_sized([140.0, 20.0], egui::Label::new(muted(reset, 12.5)));
